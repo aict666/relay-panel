@@ -254,10 +254,10 @@ mod tests {
     #[test]
     fn trusted_proxy_uses_rightmost_untrusted_xff_hop() {
         let p = Policy::from_values(None, None);
-        // Client forged "1.1.1.1"; the proxy appended the real address.
+        // Client forged "192.0.2.66"; the proxy appended the real address.
         let headers = h(&[(
             "x-forwarded-for",
-            "1.1.1.1, 2402:4e00:c013:8600::7, 172.18.0.4",
+            "192.0.2.66, 2402:4e00:c013:8600::7, 172.18.0.4",
         )]);
         assert_eq!(
             resolve_with(&p, &headers, ip("172.18.0.3")),
@@ -279,8 +279,8 @@ mod tests {
         );
         // Outside the CIDR: untrusted.
         assert_eq!(
-            resolve_with(&p, &headers, ip("203.0.114.1")),
-            ip("203.0.114.1")
+            resolve_with(&p, &headers, ip("198.51.100.201")),
+            ip("198.51.100.201")
         );
         let off = Policy::from_values(None, Some("none"));
         assert_eq!(
