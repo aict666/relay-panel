@@ -13,6 +13,22 @@ export default mergeConfig(
       environment: 'jsdom',
       setupFiles: ['./src/test/setup.ts'],
       exclude: ['node_modules', 'dist'],
+      // React's scheduler can fire one last setImmediate tick after vitest has
+      // torn down a file's jsdom environment; that tick throws
+      // "window is not defined" from react-dom with no test left to affect.
+      // Ignore exactly that teardown race; every other unhandled error still
+      // fails the run.
+      onUnhandledError(error) {
+        const stack = String((error as { stack?: unknown }).stack ?? '');
+        if (
+          (error as { name?: unknown }).name === 'ReferenceError' &&
+          (error as { message?: unknown }).message === 'window is not defined' &&
+          stack.includes('react-dom') &&
+          stack.includes('scheduler')
+        ) {
+          return false;
+        }
+      },
     },
   })
 );

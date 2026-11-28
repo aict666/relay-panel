@@ -3,7 +3,7 @@
 // test run via vitest config setupFiles.
 import '@testing-library/jest-dom/vitest';
 import { cleanup } from '@testing-library/react';
-import { afterEach, vi } from 'vitest';
+import { afterAll, afterEach, vi } from 'vitest';
 
 // jsdom doesn't implement ResizeObserver or matchMedia, but antd components
 // (Table, Collapse, Progress) reference them on mount. Provide minimal stubs so
@@ -64,4 +64,14 @@ vi.mock('@ant-design/charts', () => ({
 // do it explicitly since vitest runs without globals here.
 afterEach(() => {
   cleanup();
+});
+
+// Let React's scheduler (setImmediate-based) and antd motion timers finish any
+// work queued by the last unmounted tree BEFORE vitest tears down jsdom.
+// Otherwise a late render runs without `window` and is reported as an
+// unhandled "ReferenceError: window is not defined" that fails the run.
+afterAll(async () => {
+  for (let i = 0; i < 5; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
 });
