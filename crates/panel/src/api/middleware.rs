@@ -158,6 +158,7 @@ fn is_password_change_whitelisted(parts: &Parts) -> bool {
     match parts.method {
         Method::GET => path == "/user/me" || path == "/api/v1/user/me",
         Method::PUT => path == "/user/password" || path == "/api/v1/user/password",
+        Method::POST => path == "/auth/logout" || path == "/api/v1/auth/logout",
         _ => false,
     }
 }

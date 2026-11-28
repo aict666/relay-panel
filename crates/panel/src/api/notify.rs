@@ -101,13 +101,23 @@ fn normalized_config(
         Some(token) if !token.trim().is_empty() => token.trim().to_string(),
         _ => existing.telegram_bot_token.clone(),
     };
-    let smtp_password = match req.smtp_password {
-        Some(password) if !password.is_empty() => password,
-        _ => existing.smtp_password.clone(),
-    };
     let telegram_chat_id = req.telegram_chat_id.trim().to_string();
     let smtp_host = req.smtp_host.trim().to_string();
     let smtp_username = req.smtp_username.trim().to_string();
+    // The stored SMTP password is write-only, but it is sent to whatever
+    // endpoint the config names. Keeping it while the endpoint or identity
+    // changes would let anyone who can edit settings redirect it to a server
+    // they control (then trigger test_notify) and read it there. Any change to
+    // host / port / username / TLS therefore requires re-entering it.
+    let smtp_endpoint_changed = !smtp_host.eq_ignore_ascii_case(existing.smtp_host.trim())
+        || req.smtp_port != existing.smtp_port
+        || smtp_username != existing.smtp_username.trim()
+        || req.smtp_tls != existing.smtp_tls;
+    let smtp_password = match req.smtp_password {
+        Some(password) if !password.is_empty() => password,
+        _ if smtp_endpoint_changed => String::new(),
+        _ => existing.smtp_password.clone(),
+    };
     let smtp_from = req.smtp_from.trim().to_string();
     let recipients: Vec<&str> = req
         .smtp_to
@@ -311,6 +321,48 @@ mod tests {
             smtp_to: String::new(),
             smtp_tls: false,
         }
+    }
+
+    #[test]
+    fn smtp_password_is_dropped_when_endpoint_changes() {
+        let existing = NotifyConfig {
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: 587,
+            smtp_username: "ops".into(),
+            smtp_password: "s3cret".into(),
+            ..NotifyConfig::default()
+        };
+        let same = |r: &mut UpdateNotifyRequest| {
+            r.smtp_host = " smtp.example.com ".into();
+            r.smtp_port = 587;
+            r.smtp_username = "ops".into();
+            r.smtp_tls = existing.smtp_tls;
+        };
+        let mut req = request();
+        same(&mut req);
+        assert_eq!(
+            normalized_config(req, &existing).unwrap().smtp_password,
+            "s3cret"
+        );
+
+        let mut req = request();
+        same(&mut req);
+        req.smtp_host = "smtp.attacker.example".into();
+        assert_eq!(normalized_config(req, &existing).unwrap().smtp_password, "");
+
+        let mut req = request();
+        same(&mut req);
+        req.smtp_port = 2525;
+        assert_eq!(normalized_config(req, &existing).unwrap().smtp_password, "");
+
+        let mut req = request();
+        same(&mut req);
+        req.smtp_host = "smtp.other.example".into();
+        req.smtp_password = Some("new-pass".into());
+        assert_eq!(
+            normalized_config(req, &existing).unwrap().smtp_password,
+            "new-pass"
+        );
     }
 
     #[test]

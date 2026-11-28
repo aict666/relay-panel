@@ -7,14 +7,44 @@ const api = axios.create({
   timeout: 10000,
 });
 
+// The token of THIS tab's active session, bound by AuthProvider. Requests use
+// it instead of re-reading localStorage, so after another tab logs in as a
+// different account this tab can never send the new principal's token on
+// behalf of its stale UI (the storage event then resyncs this tab).
+// `undefined` = AuthProvider not mounted yet → fall back to localStorage.
+let activeToken: string | null | undefined;
+
+export function setActiveToken(token: string | null | undefined) {
+  activeToken = token;
+}
+
+export function getActiveToken(): string | null {
+  return activeToken !== undefined ? activeToken : localStorage.getItem('token');
+}
+
 // Attach JWT to every request if present
 api.interceptors.request.use((config) => {
-  const token = localStorage.getItem('token');
+  const token = getActiveToken();
   if (token) {
     config.headers.Authorization = `Bearer ${token}`;
   }
   return config;
 });
+
+/** Revoke the given session server-side. Uses fetch (not the axios instance)
+ *  so it neither depends on the interceptor's token nor re-enters the 401
+ *  handler; keepalive lets it finish while the page navigates away. */
+export function revokeSessionOnServer(token: string): void {
+  try {
+    void fetch('/api/v1/auth/logout', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      keepalive: true,
+    }).catch(() => undefined);
+  } catch {
+    // Best effort: a failed revoke still clears the local session.
+  }
+}
 
 // v0.4.10: 401 handling is delegated to an injected handler (registered by
 // AuthProvider) instead of mutating localStorage / forcing a navigation here.

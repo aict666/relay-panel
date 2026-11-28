@@ -1,4 +1,5 @@
 import {
+  Fragment,
   createContext,
   useCallback,
   useEffect,
@@ -10,6 +11,8 @@ import api from '../api/client';
 import {
   setUnauthorizedHandler,
   setPasswordChangeRequiredHandler,
+  setActiveToken,
+  revokeSessionOnServer,
   type ApiEnvelope,
 } from '../api/client';
 import type { UserSelf } from '../api/types';
@@ -47,8 +50,9 @@ interface AuthContextValue extends AuthState {
   /** Persist the token, then immediately fetch /user/me to resolve the real
    *  role + account projection. Await this in Login before navigating. */
   login: (token: string) => Promise<void>;
-  /** Clear all auth state + localStorage. Idempotent: safe to call many times
-   *  (e.g. concurrent 401s). Does NOT navigate — RequireAuth handles that. */
+  /** User-initiated logout: revoke the session server-side, then clear all
+   *  auth state + localStorage. Idempotent: safe to call many times. Does NOT
+   *  navigate — RequireAuth handles that. */
   logout: () => void;
   /** Re-fetch /user/me and refresh the cached user. Use after password change,
    *  plan change, etc. */
@@ -61,9 +65,15 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 export { AuthContext };
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [token, setToken] = useState<string | null>(() =>
-    localStorage.getItem('token')
-  );
+  const [token, setToken] = useState<string | null>(() => {
+    const stored = localStorage.getItem('token');
+    setActiveToken(stored);
+    return stored;
+  });
+  // Bumped when ANOTHER tab switches or clears the session. Children are
+  // keyed by it so every page (including ones that never read useAuth)
+  // unmounts and drops state that belonged to the previous principal.
+  const [sessionEpoch, setSessionEpoch] = useState(0);
   const [isAdmin, setIsAdmin] = useState<boolean>(
     () => localStorage.getItem('admin') === 'true'
   );
@@ -78,19 +88,45 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // an older session can never overwrite the role of a newer one.
   const authGenerationRef = useRef(0);
 
-  const clearAuth = useCallback(() => {
+  // The token this tab is acting with (mirrors `token` without waiting for a
+  // re-render, so callbacks never act on a stale closure).
+  const tokenRef = useRef<string | null>(token);
+
+  /** Clear in-memory auth state only (no localStorage writes). */
+  const resetMemoryAuth = useCallback((nextToken: string | null) => {
     authGenerationRef.current += 1;
-    localStorage.removeItem('token');
-    localStorage.removeItem('admin');
-    setToken(null);
+    tokenRef.current = nextToken;
+    setActiveToken(nextToken);
+    setToken(nextToken);
     setIsAdmin(false);
     setUser(null);
     setMustChangePassword(false);
   }, []);
 
+  const clearAuth = useCallback(() => {
+    // Only remove the persisted session if it is still THIS tab's session: a
+    // late 401 for an old token must not log out an account another tab has
+    // since signed in with.
+    const stored = localStorage.getItem('token');
+    if (stored === null || stored === tokenRef.current) {
+      localStorage.removeItem('token');
+      localStorage.removeItem('admin');
+    }
+    resetMemoryAuth(null);
+  }, [resetMemoryAuth]);
+
+  /** 401 path: the server already rejected the token, just clear locally. */
+  const handleUnauthorized = useCallback(() => {
+    if (loggedOutRef.current) return;
+    loggedOutRef.current = true;
+    clearAuth();
+  }, [clearAuth]);
+
   const logout = useCallback(() => {
     if (loggedOutRef.current) return;
     loggedOutRef.current = true;
+    const current = tokenRef.current;
+    if (current) revokeSessionOnServer(current);
     clearAuth();
   }, [clearAuth]);
 
@@ -144,6 +180,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const generation = ++authGenerationRef.current;
       localStorage.setItem('token', newToken);
       localStorage.removeItem('admin');
+      tokenRef.current = newToken;
+      setActiveToken(newToken);
       setToken(newToken);
       setUser(null);
       setIsAdmin(false);
@@ -191,12 +229,39 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Register the axios 401 handler. logout is stable (useCallback + ref), so
-  // this effect binds once and unbinds on unmount.
+  // Register the axios 401 handler. It is stable (useCallback + ref), so this
+  // effect binds once and unbinds on unmount.
   useEffect(() => {
-    setUnauthorizedHandler(logout);
+    setUnauthorizedHandler(handleUnauthorized);
     return () => setUnauthorizedHandler(null);
-  }, [logout]);
+  }, [handleUnauthorized]);
+
+  // Cross-tab sync: localStorage is shared by every tab of this origin. When
+  // another tab logs out or signs in as someone else, drop this tab's stale
+  // principal immediately instead of keeping its admin UI and secrets around.
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.storageArea !== localStorage) return;
+      if (event.key !== null && event.key !== 'token') return;
+      const next = localStorage.getItem('token');
+      if (next === tokenRef.current) return;
+      setSessionEpoch((epoch) => epoch + 1);
+      if (!next) {
+        loggedOutRef.current = true;
+        resetMemoryAuth(null);
+        return;
+      }
+      loggedOutRef.current = false;
+      setAuthReady(false);
+      resetMemoryAuth(next);
+      void (async () => {
+        await refreshCurrentUser();
+        if (tokenRef.current === next) setAuthReady(true);
+      })();
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [refreshCurrentUser, resetMemoryAuth]);
 
   // v0.4.10 PR4: register the PASSWORD_CHANGE_REQUIRED handler. A 403 with that
   // code from any API call flips mustChangePassword on, which the route guard
@@ -217,5 +282,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     refreshCurrentUser,
   };
 
-  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+  return (
+    <AuthContext.Provider value={value}>
+      <Fragment key={sessionEpoch}>{children}</Fragment>
+    </AuthContext.Provider>
+  );
 }

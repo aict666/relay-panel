@@ -60,6 +60,13 @@ pub struct TrafficCounter {
     // lock and do a lock-free atomic fetch_add, so they never serialize on each
     // other — this is the per-packet path for both TCP and UDP forwarding.
     data: Arc<RwLock<HashMap<i64, RuleCounters>>>,
+    /// Rules whose listeners were stopped (paused / deleted / moved) but whose
+    /// unreported bytes are still owed to the panel. Their counters are NOT
+    /// dropped on stop: a paused rule's final bytes are still billable, and
+    /// dropping them let a tenant pause/resume (or delete/recreate) to erase
+    /// traffic before the next flush. A retired rule is forgotten only when
+    /// the panel rejects it (deleted / moved away), see `report_traffic`.
+    retired: StdMutex<std::collections::HashSet<i64>>,
     report_state: Mutex<ReportState>,
     outbox: Option<PathBuf>,
     _outbox_lock: Option<std::fs::File>,
@@ -70,6 +77,7 @@ impl TrafficCounter {
     pub fn new() -> Self {
         Self {
             data: Arc::new(RwLock::new(HashMap::new())),
+            retired: StdMutex::new(std::collections::HashSet::new()),
             report_state: Mutex::new(ReportState::default()),
             outbox: None,
             _outbox_lock: None,
@@ -151,6 +159,7 @@ impl TrafficCounter {
         )?;
         Ok(Self {
             data: Arc::new(RwLock::new(HashMap::new())),
+            retired: StdMutex::new(std::collections::HashSet::new()),
             report_state: Mutex::new(state),
             outbox: Some(path),
             _outbox_lock: Some(lock),
@@ -249,8 +258,46 @@ impl TrafficCounter {
     /// when a listener is permanently stopped (rule deleted or no longer in the
     /// config) so that orphaned bytes don't poison future traffic batches — a
     /// stale rule_id causes the panel to atomically reject the entire batch.
+    #[cfg(test)]
     pub async fn prune_rule(&self, rule_id: i64) {
         self.data.write().await.remove(&rule_id);
+        self.retired_set().remove(&rule_id);
+    }
+
+    fn retired_set(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<i64>> {
+        self.retired.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A rule's listeners stopped. Keep its unreported bytes for the next
+    /// report instead of dropping them (see `retired`).
+    pub fn retire_rule(&self, rule_id: i64) {
+        self.retired_set().insert(rule_id);
+    }
+
+    /// The rule is (again) part of this node's config.
+    pub fn reactivate_rule(&self, rule_id: i64) {
+        self.retired_set().remove(&rule_id);
+    }
+
+    #[cfg(test)]
+    pub fn is_retired(&self, rule_id: i64) -> bool {
+        self.retired_set().contains(&rule_id)
+    }
+
+    /// After the panel rejected a batch (missing / foreign rule): drop every
+    /// RETIRED rule from the counters and report whether any was dropped. The
+    /// remaining rules' bytes are untouched and go out in the next batch, so
+    /// one deleted rule can no longer erase every other tenant's traffic.
+    async fn forget_retired(&self) -> bool {
+        let retired: Vec<i64> = self.retired_set().drain().collect();
+        if retired.is_empty() {
+            return false;
+        }
+        let mut map = self.data.write().await;
+        for rule_id in &retired {
+            map.remove(rule_id);
+        }
+        true
     }
 
     /// Test-only: check whether a rule_id has any accumulated bytes.
@@ -581,6 +628,20 @@ impl Drop for TcpConnectionGuard {
 }
 
 pub async fn report_traffic(config: &NodeConfig, counter: &TrafficCounter) {
+    // A rejection caused by a retired (deleted / moved) rule drops only that
+    // rule and immediately retries the rest once.
+    if report_traffic_once(config, counter).await == ReportOutcome::RejectedRetired {
+        let _ = report_traffic_once(config, counter).await;
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReportOutcome {
+    Done,
+    RejectedRetired,
+}
+
+async fn report_traffic_once(config: &NodeConfig, counter: &TrafficCounter) -> ReportOutcome {
     // Retain the same id AND bytes after an uncertain outcome. Taking a new
     // snapshot after a lost ACK would charge the old bytes a second time.
     let mut state = counter.report_state.lock().await;
@@ -594,12 +655,12 @@ pub async fn report_traffic(config: &NodeConfig, counter: &TrafficCounter) {
             .collect();
         if reports.is_empty() {
             snap.commit().await;
-            return;
+            return ReportOutcome::Done;
         }
         let mut random = [0u8; 16];
         if let Err(error) = getrandom::fill(&mut random) {
             tracing::error!("cannot generate traffic batch identity: {error}");
-            return;
+            return ReportOutcome::Done;
         }
         state.pending = Some(PendingBatch {
             report: TrafficReport {
@@ -615,7 +676,7 @@ pub async fn report_traffic(config: &NodeConfig, counter: &TrafficCounter) {
     // replay the same identity, never turn into an untracked new transaction.
     if let Err(error) = counter.persist(Some(&batch.report), state.last_acked.as_deref()) {
         tracing::error!("cannot persist traffic outbox; report not sent: {error}");
-        return;
+        return ReportOutcome::Done;
     }
 
     let url = format!("{}/api/v1/node/report_traffic", config.panel_url);
@@ -643,7 +704,7 @@ pub async fn report_traffic(config: &NodeConfig, counter: &TrafficCounter) {
             let status = r.status();
             if !status.is_success() {
                 tracing::warn!("report_traffic HTTP {} (not 2xx)", status);
-                return;
+                return ReportOutcome::Done;
             }
             match r.json::<ApiResponse<()>>().await {
                 Ok(resp) if resp.code == 0 => {
@@ -655,7 +716,7 @@ pub async fn report_traffic(config: &NodeConfig, counter: &TrafficCounter) {
                         tracing::error!(
                             "cannot persist traffic ACK; original batch retained: {error}"
                         );
-                        return;
+                        return ReportOutcome::Done;
                     }
                     let batch = state.pending.take().expect("pending batch");
                     for captured in batch.captured {
@@ -683,12 +744,27 @@ pub async fn report_traffic(config: &NodeConfig, counter: &TrafficCounter) {
                     // A 401 cannot tell whether an EARLIER attempt committed
                     // before credentials changed; retain the original identity.
                     // 500, proxy errors and parse failures retain it as well.
+                    let mut outcome = ReportOutcome::Done;
                     if matches!(resp.code, 400 | 403) {
                         if let Err(error) = counter.persist(None, state.last_acked.as_deref()) {
                             tracing::error!("cannot persist rejected traffic state: {error}");
-                            return;
+                            return ReportOutcome::Done;
                         }
-                        state.pending = None;
+                        // A batch restored from disk has no live counters
+                        // behind it; put its bytes back so dropping a rejected
+                        // rule does not erase every other rule in the batch.
+                        if let Some(batch) = state.pending.take() {
+                            if resp.code == 403 && batch.captured.is_empty() {
+                                for entry in &batch.report.reports {
+                                    counter
+                                        .add(entry.rule_id, entry.upload, entry.download)
+                                        .await;
+                                }
+                            }
+                        }
+                        if resp.code == 403 && counter.forget_retired().await {
+                            outcome = ReportOutcome::RejectedRetired;
+                        }
                     }
                     tracing::warn!(
                         "report_traffic rejected: HTTP {} code {} msg={}",
@@ -696,6 +772,7 @@ pub async fn report_traffic(config: &NodeConfig, counter: &TrafficCounter) {
                         resp.code,
                         resp.message
                     );
+                    return outcome;
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -708,6 +785,7 @@ pub async fn report_traffic(config: &NodeConfig, counter: &TrafficCounter) {
         }
         Err(e) => tracing::warn!("report_traffic error: {}", e),
     }
+    ReportOutcome::Done
 }
 
 /// Report real system metrics: CPU %, memory %, active connections, uptime.
@@ -1492,6 +1570,62 @@ mod tests {
             request.extend_from_slice(&buf[..n]);
         }
         serde_json::from_slice(&request[header_end..header_end + length]).unwrap()
+    }
+
+    /// A panel rejection caused by a retired (deleted / moved) rule drops only
+    /// that rule; every other tenant's bytes are re-sent immediately instead of
+    /// being discarded with the rejected batch.
+    #[tokio::test]
+    async fn rejected_retired_rule_does_not_erase_other_rules_traffic() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = NodeConfig {
+            panel_url: format!("http://{}", listener.local_addr().unwrap()),
+            token: "test".into(),
+            poll_interval: 1,
+            tls_cert_path: None,
+            tls_key_path: None,
+            network_interface: "auto".into(),
+            listen_ipv4: "127.0.0.1".into(),
+            listen_ipv6: String::new(),
+            outbound_interface: "auto".into(),
+            outbound_bind_ipv4: None,
+        };
+        let server = tokio::spawn(async move {
+            let mut batches = Vec::new();
+            for index in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                batches.push(read_http_batch(&mut socket).await);
+                let body = if index == 0 {
+                    r#"{"code":403,"message":"rule not available","data":null}"#
+                } else {
+                    r#"{"code":0,"message":"ok","data":null}"#
+                };
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+            batches
+        });
+        let counter = TrafficCounter::new();
+        counter.add(7, 100, 200).await; // rule deleted on the panel
+        counter.add(8, 5, 6).await; // another tenant's live rule
+        counter.retire_rule(7);
+        report_traffic(&config, &counter).await;
+        let batches = tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(batches.len(), 2);
+        let retry: Vec<(i64, u64, u64)> = batches[1]
+            .reports
+            .iter()
+            .map(|e| (e.rule_id, e.upload, e.download))
+            .collect();
+        assert_eq!(retry, vec![(8, 5, 6)]);
+        assert!(!counter.has_rule(7).await);
+        assert!(
+            !counter.has_rule(8).await,
+            "acknowledged bytes are consumed"
+        );
     }
 
     #[tokio::test]

@@ -107,8 +107,20 @@ pub async fn reset_user_password(
             return Json(err(500, "数据库错误"));
         }
     };
-    if target_is_admin && id != admin.user_id {
-        return Json(err(403, "无法重置其他管理员的密码"));
+    // Administrators (including the caller) never go through the forced
+    // reset path: an admin changing their OWN password must use
+    // PUT /user/password, which re-authenticates with current_password, so a
+    // stolen admin bearer token cannot silently take over the account. Local
+    // recovery remains available through the `reset-password` CLI.
+    if target_is_admin {
+        return Json(err(
+            403,
+            if id == admin.user_id {
+                "管理员请在账户页面使用当前密码修改自己的密码"
+            } else {
+                "无法重置其他管理员的密码"
+            },
+        ));
     }
 
     let new_hash = match hash_password_async(&req.new_password).await {

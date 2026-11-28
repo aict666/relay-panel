@@ -15,6 +15,10 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
+# Least privilege: these jobs run PR-controlled code and never write.
+permissions:
+  contents: read
+
 jobs:
   privacy:
     uses: ./.github/workflows/privacy-check.yml
@@ -53,6 +57,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Install Rust (rust-toolchain.toml)
         run: rustup show

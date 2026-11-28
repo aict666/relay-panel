@@ -247,23 +247,29 @@ pub async fn update_user(
         None
     };
 
-    // Cannot ban or suspend an admin user (privilege protection). The role is
-    // immutable through this endpoint; the transactional update below still
-    // decides whether a missing target is a 404.
-    if req.banned == Some(true) || req.suspended == Some(true) {
-        let is_admin = match state.db.is_admin(id).await {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::error!("update_user {}: is_admin lookup failed: {}", id, e);
-                return Json(err(500, "数据库错误"));
-            }
-        };
-        if is_admin {
-            return if req.banned == Some(true) {
-                Json(err(400, "无法封禁管理员用户"))
-            } else {
-                Json(err(400, "无法暂停管理员用户"))
-            };
+    // Privilege protection: an administrator can never be banned or
+    // suspended, and one administrator can never change a PEER
+    // administrator's balance, quotas or authorization (traffic_limit /
+    // max_rules would otherwise pause or cap the peer's rules). The role is
+    // immutable through HTTP, so this check cannot race a promotion; the
+    // transactional update below still decides whether a missing target is a
+    // 404.
+    let target_is_admin = match state.db.is_admin(id).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!("update_user {}: is_admin lookup failed: {}", id, e);
+            return Json(err(500, "数据库错误"));
+        }
+    };
+    if target_is_admin {
+        if req.banned == Some(true) {
+            return Json(err(400, "无法封禁管理员用户"));
+        }
+        if req.suspended == Some(true) {
+            return Json(err(400, "无法暂停管理员用户"));
+        }
+        if id != _admin.user_id {
+            return Json(err(403, "无法修改其他管理员的账户"));
         }
     }
 
@@ -552,6 +558,7 @@ pub async fn admin_buy_plan_for_user(
             Json(ApiResponse::success(()))
         }
         Err(BuyPlanError::InsufficientBalance) => Json(err(400, "余额不足")),
+        Err(BuyPlanError::FreePlanAlreadyClaimed) => Json(err(409, "免费套餐每个账户只能领取一次")),
         Err(BuyPlanError::AutoRenewUnavailable) => {
             Json(err(409, "封禁或暂停的账户不能开启自动续费"))
         }

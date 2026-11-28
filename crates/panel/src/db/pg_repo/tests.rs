@@ -18,6 +18,15 @@ use relay_shared::protocol::TrafficEntry;
 use sqlx::postgres::PgPoolOptions;
 
 #[tokio::test]
+async fn pg_free_plan_single_claim_contract() {
+    let Some(db) = repo("free_plan_claim").await else {
+        return;
+    };
+    crate::db::billing_contract::free_plan_single_claim_contract(&db).await;
+    cleanup(&db).await;
+}
+
+#[tokio::test]
 async fn pg_prepaid_downtime_and_suspension_contract() {
     let Some(db) = repo("prepaid_downtime").await else {
         return;
@@ -3557,6 +3566,29 @@ async fn pg_change_own_password_bumps_version_and_clears_must_change() {
         0,
         "a stale verified hash must not overwrite the new password (PG)"
     );
+    cleanup(&db).await;
+}
+
+#[tokio::test]
+async fn pg_revoke_sessions_bumps_token_version() {
+    let Some(db) = repo("revoke_sessions").await else {
+        return;
+    };
+    sqlx::query(
+        "INSERT INTO users (id, username, password, admin, token_version, must_change_password) \
+         VALUES (2, 'u2', 'pw', FALSE, 4, FALSE)",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(db.revoke_sessions(2).await.unwrap(), 1);
+    let s = db.find_auth_state_by_id(2).await.unwrap().unwrap();
+    assert_eq!(s.1, 5, "token_version must increment (PG)");
+    assert_eq!(
+        db.find_password_by_id(2).await.unwrap().as_deref(),
+        Some("pw")
+    );
+    assert_eq!(db.revoke_sessions(999).await.unwrap(), 0);
     cleanup(&db).await;
 }
 
@@ -7572,6 +7604,27 @@ async fn pg_tunnel_entry_move_keeps_a_scoped_drain_and_billing_lease() {
         .unwrap()[0],
         TrafficEntryResult::Unavailable
     ));
+    sqlx::query(
+        "UPDATE forward_rule_retired_entries SET created_at=to_char((now() - interval '2 hours') AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') WHERE rule_id=$1",
+    )
+    .bind(rule_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        db.renew_draining_tunnel_rule_ids_for_group(721, &[rule_id])
+            .await
+            .unwrap(),
+        0,
+        "drain lease renewal is capped by its absolute lifetime (PG)"
+    );
+    sqlx::query(
+        "UPDATE forward_rule_retired_entries SET created_at=to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') WHERE rule_id=$1",
+    )
+    .bind(rule_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
     sqlx::query("UPDATE forward_rules SET paused=TRUE WHERE id=$1")
         .bind(rule_id)
         .execute(&db.pool)

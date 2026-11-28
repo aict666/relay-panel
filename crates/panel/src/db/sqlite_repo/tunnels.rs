@@ -1,7 +1,7 @@
 use super::SqliteRepository;
 use crate::db::error::DbError;
 use crate::db::repo::{
-    TunnelDeleteOutcome, TunnelRepository, ENTRY_DRAIN_LEASE_TTL_SECS,
+    TunnelDeleteOutcome, TunnelRepository, ENTRY_DRAIN_LEASE_TTL_SECS, MAX_ENTRY_DRAIN_LEASE_SECS,
     ROUTE_TRANSITION_LEASE_TTL_SECS, ROUTE_TRANSITION_STAGE_SECS,
 };
 use async_trait::async_trait;
@@ -469,7 +469,7 @@ impl TunnelRepository for SqliteRepository {
                          (u.all_device_groups=1 OR EXISTS(SELECT 1 FROM user_device_groups udg \
                            WHERE udg.user_id=u.id AND udg.device_group_id=?)))) \
                      ON CONFLICT(rule_id,tunnel_id,device_group_id) DO UPDATE \
-                       SET expires_at=excluded.expires_at",
+                       SET expires_at=excluded.expires_at,created_at=excluded.created_at",
                         )
                         .bind(id)
                         .bind(old_entry)
@@ -846,13 +846,18 @@ impl TunnelRepository for SqliteRepository {
             return Ok(0);
         }
         let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-            "UPDATE forward_rule_retired_entries SET expires_at=unixepoch()+",
+            "UPDATE forward_rule_retired_entries SET expires_at=MIN(unixepoch()+",
         );
         query
             .push_bind(ENTRY_DRAIN_LEASE_TTL_SECS)
-            .push(" WHERE device_group_id=")
+            .push(",unixepoch(created_at)+")
+            .push_bind(MAX_ENTRY_DRAIN_LEASE_SECS)
+            .push(") WHERE device_group_id=")
             .push_bind(group_id)
             .push(" AND expires_at>=unixepoch()")
+            .push(" AND unixepoch(created_at)+")
+            .push_bind(MAX_ENTRY_DRAIN_LEASE_SECS)
+            .push(">unixepoch()")
             .push(" AND rule_id IN (");
         let mut separated = query.separated(",");
         for rule_id in rule_ids {

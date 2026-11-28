@@ -44,6 +44,28 @@ const MAX_TARGETS: usize = 32;
 /// `challenge` is the opaque per-run string the panel sent in the probe; we
 /// MUST echo it back verbatim in DiagnoseResult.challenge or the panel rejects
 /// the result (v0.4.9 secure-diagnose protocol).
+/// Process-wide cap on concurrently running diagnoses. Each one fans out up
+/// to MAX_CONCURRENT_PROBES outbound TCP probes, so an unbounded number of
+/// panel requests must not turn this node into a probe amplifier.
+const MAX_CONCURRENT_DIAGNOSES: usize = 4;
+
+fn diagnose_slots() -> &'static Arc<tokio::sync::Semaphore> {
+    static SLOTS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DIAGNOSES)))
+}
+
+/// One HTTP client (connection pool) for all result reports, with a request
+/// timeout so a slow panel cannot pin diagnosis tasks forever.
+fn report_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
 pub async fn run_and_report(
     manager: &Arc<Mutex<ForwarderManager>>,
     config: &NodeConfig,
@@ -52,6 +74,16 @@ pub async fn run_and_report(
     rule_id: i64,
     challenge: String,
 ) {
+    // Drop (do not queue) a request when every slot is busy: the panel run
+    // times out on its own, and queueing would let a burst grow unbounded.
+    let Ok(_slot) = diagnose_slots().clone().try_acquire_owned() else {
+        tracing::warn!(
+            "diagnose {}: {} diagnoses already running; request dropped",
+            request_id,
+            MAX_CONCURRENT_DIAGNOSES
+        );
+        return;
+    };
     let result = diagnose(manager, &request_id, rule_id, challenge).await;
     let mut result = result;
     result.node_id = node_id.to_string();
@@ -218,8 +250,7 @@ async fn probe_tcp(addr: &str, source_ipv4: Option<std::net::Ipv4Addr>) -> Targe
 /// POST the result to the panel (same channel/auth as report_status).
 async fn report(config: &NodeConfig, result: DiagnoseResult) -> Result<(), String> {
     let url = format!("{}/api/v1/node/diagnose_result", config.panel_url);
-    let client = reqwest::Client::new();
-    let resp = client
+    let resp = report_client()
         .post(&url)
         .header("Authorization", format!("Bearer {}", config.token))
         .json(&result)

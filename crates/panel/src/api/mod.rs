@@ -8,6 +8,7 @@ pub mod admin;
 pub mod announcements;
 pub mod audit;
 pub mod auth;
+pub mod client_ip;
 pub mod diagnose;
 pub mod geoip;
 pub mod groups;
@@ -44,6 +45,7 @@ pub fn routes() -> Router<AppState> {
         // Auth
         .route("/auth/login", axum::routing::post(auth::login))
         .route("/auth/register", axum::routing::post(auth::register))
+        .route("/auth/logout", axum::routing::post(auth::logout))
         // v0.4.10 PR3: public (unauthenticated) registration-status probe.
         .route(
             "/auth/registration-status",

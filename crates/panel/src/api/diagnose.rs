@@ -20,8 +20,8 @@ use relay_shared::protocol::{
 };
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
 
 use crate::api::middleware::AuthUser;
 use crate::api::node::extract_node_token;
@@ -35,28 +35,57 @@ use relay_shared::protocol::ApiResponse;
 /// How long a diagnosis run waits for node results before giving up.
 pub const DIAGNOSE_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// Hard cap on concurrently registered diagnosis runs (process-wide).
+pub const MAX_ACTIVE_RUNS: usize = 256;
+/// Concurrent diagnosis runs one user may hold open.
+pub const MAX_RUNS_PER_USER: usize = 2;
+
+/// A node participating in a run, scoped by the device group whose token it
+/// authenticates with. node_id alone is NOT an identity: any node holding a
+/// group token can claim any node_id string.
+pub type NodeKey = (i64, String);
+
 /// One in-flight (or recently-finished) diagnosis run.
 #[derive(Debug)]
 pub struct DiagnoseRun {
     pub rule_id: i64,
+    pub user_id: i64,
     pub started_at: Instant,
-    /// node_id → result. A node_id that was sent the probe but hasn't replied
-    /// yet is absent from this map; the caller treats that as "timeout".
-    pub results: HashMap<String, DiagnoseResult>,
-    /// The set of node_ids we expect results from (populated from node_status).
-    pub expected_node_ids: Vec<String>,
-    /// v0.4.9: the opaque per-run challenge the panel sent in
-    /// DiagnoseRuleMessage. A recorded result MUST echo this verbatim or it's
-    /// rejected — defeats a forged result that guesses request_id+node_id.
-    pub challenge: String,
+    /// (group_id, node_id) → result. A node that was sent the probe but hasn't
+    /// replied yet is absent; the caller treats that as "timeout".
+    pub results: HashMap<NodeKey, DiagnoseResult>,
+    /// The nodes we expect results from, in display order.
+    pub expected: Vec<NodeKey>,
+    /// Per-node opaque challenge. A recorded result MUST echo the challenge
+    /// that was sent to THAT node, so one node cannot forge another node's
+    /// result even inside the same group.
+    pub challenges: HashMap<NodeKey, String>,
 }
 
-/// In-memory registry of active diagnosis runs, keyed by request_id.
-/// Entries are removed lazily when fetched past their deadline, or by a
-/// periodic sweep (callers don't need to drive the sweep — reads prune too).
+#[derive(Debug, PartialEq, Eq)]
+pub enum DiagnoseStartError {
+    /// Too many concurrent runs (globally, for this user, or for this rule).
+    Busy,
+}
+
+/// In-memory registry of active diagnosis runs, keyed by request_id. Runs are
+/// removed by the [`RunGuard`] returned from [`DiagnoseRegistry::start`] (also
+/// when the HTTP request is cancelled), and expired runs are swept on start.
 #[derive(Clone, Default)]
 pub struct DiagnoseRegistry {
     inner: Arc<Mutex<HashMap<String, DiagnoseRun>>>,
+}
+
+/// Removes its run from the registry when dropped.
+pub struct RunGuard {
+    registry: DiagnoseRegistry,
+    pub request_id: String,
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        self.registry.remove(&self.request_id);
+    }
 }
 
 impl DiagnoseRegistry {
@@ -64,107 +93,132 @@ impl DiagnoseRegistry {
         Self::default()
     }
 
-    /// Register a new run. Returns the request_id and the per-run challenge
-    /// (the caller puts the challenge into the outgoing DiagnoseRuleMessage).
-    pub async fn start(&self, rule_id: i64, expected_node_ids: Vec<String>) -> (String, String) {
-        let request_id = uuid_v4_str();
-        let challenge = uuid_v4_str();
-        let run = DiagnoseRun {
-            rule_id,
-            started_at: Instant::now(),
-            results: HashMap::new(),
-            expected_node_ids,
-            challenge: challenge.clone(),
-        };
-        self.inner.lock().await.insert(request_id.clone(), run);
-        (request_id, challenge)
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, DiagnoseRun>> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Record a result arriving from a node. Returns false (caller rejects the
-    /// POST) if:
-    ///   - the request_id is unknown/expired;
-    ///   - the node_id wasn't in the expected set (forged node);
-    ///   - v0.4.9: the echoed challenge is empty or doesn't byte-for-byte match
-    ///     the one the panel sent. This rejects a v0.4.8 node (which omits the
-    ///     field) as well as any forged result that didn't actually receive the
-    ///     probe. The panel only dispatches to >=0.4.9 nodes, so a legitimately
-    ///     accepted result MUST carry the exact challenge.
+    /// Register a new run for `user_id` and return its guard plus the
+    /// per-node challenge map (each node's DiagnoseRuleMessage carries its own
+    /// challenge). Fails with `Busy` when the global, per-user, or per-rule
+    /// concurrency budget is exhausted.
+    pub fn start(
+        &self,
+        rule_id: i64,
+        user_id: i64,
+        expected: Vec<NodeKey>,
+    ) -> Result<(RunGuard, HashMap<NodeKey, String>), DiagnoseStartError> {
+        let mut map = self.lock();
+        let now = Instant::now();
+        map.retain(|_, run| now.duration_since(run.started_at) < DIAGNOSE_TIMEOUT * 2);
+        if map.len() >= MAX_ACTIVE_RUNS
+            || map.values().filter(|r| r.user_id == user_id).count() >= MAX_RUNS_PER_USER
+            || map.values().any(|r| r.rule_id == rule_id)
+        {
+            return Err(DiagnoseStartError::Busy);
+        }
+        let request_id = uuid_v4_str();
+        let challenges: HashMap<NodeKey, String> = expected
+            .iter()
+            .map(|key| (key.clone(), uuid_v4_str()))
+            .collect();
+        map.insert(
+            request_id.clone(),
+            DiagnoseRun {
+                rule_id,
+                user_id,
+                started_at: now,
+                results: HashMap::new(),
+                expected,
+                challenges: challenges.clone(),
+            },
+        );
+        Ok((
+            RunGuard {
+                registry: self.clone(),
+                request_id,
+            },
+            challenges,
+        ))
+    }
+
+    /// Record a result posted by a node authenticated for `group_id`. Returns
+    /// false (caller rejects the POST with one uniform error) if the
+    /// request_id is unknown/expired, (group_id, node_id) was not sent this
+    /// run's probe, the rule_id differs from the run's, or the echoed
+    /// challenge is empty / not the one sent to that node.
     ///
-    /// Stale/duplicate results for an already-replied node_id overwrite
-    /// (last-write-wins is fine for a probe).
-    pub async fn record(&self, request_id: &str, result: DiagnoseResult) -> bool {
-        let mut map = self.inner.lock().await;
-        let Some(run) = map.get_mut(request_id) else {
+    /// Duplicate results for an already-replied node overwrite (last write
+    /// wins is fine for a probe).
+    pub fn record(&self, group_id: i64, result: DiagnoseResult) -> bool {
+        let mut map = self.lock();
+        let Some(run) = map.get_mut(&result.request_id) else {
             return false;
         };
-        // Accept only expected node_ids to prevent a node from injecting results
-        // for a run it wasn't part of. node_id may be empty on old nodes; in
-        // that case accept by group-scoped fallback (the caller passes a
-        // synthesized id).
-        if !run.expected_node_ids.iter().any(|n| n == &result.node_id) {
+        if Instant::now().duration_since(run.started_at) >= DIAGNOSE_TIMEOUT * 2 {
             return false;
         }
-        // v0.4.9: challenge must be non-empty and match exactly. An empty echo
-        // (pre-0.4.9 node, or a forged body) is rejected outright.
-        if result.challenge.is_empty() || result.challenge != run.challenge {
+        if result.rule_id != run.rule_id {
             return false;
         }
-        run.results.insert(result.node_id.clone(), result);
+        let key: NodeKey = (group_id, result.node_id.clone());
+        if !run.expected.contains(&key) {
+            return false;
+        }
+        match run.challenges.get(&key) {
+            Some(challenge) if !result.challenge.is_empty() && *challenge == result.challenge => {}
+            _ => return false,
+        }
+        run.results.insert(key, result);
         true
     }
 
-    /// v0.4.14: prune a run's expected set to ONLY the nodes the probe was
-    /// actually delivered to. Called after dispatch: if the WS dropped between
-    /// the online check and `send_node` (returning 0), that node must NOT keep
-    /// the run waiting for a reply it will never send — otherwise we'd wait the
-    /// full deadline and falsely report Timeout. Returns the pruned expected
-    /// count.
-    pub async fn retain_expected(
+    /// Prune a run's expected set to ONLY the nodes the probe was actually
+    /// delivered to, so a node whose WS dropped between the online check and
+    /// `send_node` cannot hold the wait open. Returns the pruned count.
+    pub fn retain_expected(
         &self,
         request_id: &str,
-        keep: &std::collections::HashSet<String>,
+        keep: &std::collections::HashSet<NodeKey>,
     ) -> usize {
-        let mut map = self.inner.lock().await;
+        let mut map = self.lock();
         let Some(run) = map.get_mut(request_id) else {
             return 0;
         };
-        run.expected_node_ids.retain(|n| keep.contains(n));
-        run.expected_node_ids.len()
+        run.expected.retain(|n| keep.contains(n));
+        run.expected.len()
     }
 
     /// Whether all expected nodes have replied.
-    pub async fn all_received(&self, request_id: &str) -> bool {
-        let map = self.inner.lock().await;
+    pub fn all_received(&self, request_id: &str) -> bool {
+        let map = self.lock();
         let Some(run) = map.get(request_id) else {
             return true; // gone → stop waiting
         };
-        run.results.len() >= run.expected_node_ids.len()
+        run.results.len() >= run.expected.len()
     }
 
-    /// Collect the results so far for a run (does NOT remove it).
-    pub async fn snapshot(&self, request_id: &str) -> Option<(i64, Vec<DiagnoseResult>)> {
-        let map = self.inner.lock().await;
+    /// Collect the results so far for a run in expected order (does NOT
+    /// remove it).
+    pub fn snapshot(&self, request_id: &str) -> Option<(i64, Vec<(i64, DiagnoseResult)>)> {
+        let map = self.lock();
         let run = map.get(request_id)?;
         Some((
             run.rule_id,
-            run.expected_node_ids
+            run.expected
                 .iter()
-                .filter_map(|nid| run.results.get(nid).cloned())
+                .filter_map(|key| run.results.get(key).map(|r| (key.0, r.clone())))
                 .collect(),
         ))
     }
 
     /// Remove a finished/abandoned run.
-    pub async fn remove(&self, request_id: &str) {
-        self.inner.lock().await.remove(request_id);
+    pub fn remove(&self, request_id: &str) {
+        self.lock().remove(request_id);
     }
 
-    /// Drop runs past their deadline. Called opportunistically; not required
-    /// for correctness, just bounds memory.
-    pub async fn sweep(&self) {
-        let now = Instant::now();
-        let mut map = self.inner.lock().await;
-        map.retain(|_, run| now.duration_since(run.started_at) < DIAGNOSE_TIMEOUT * 2);
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.lock().len()
     }
 }
 
@@ -314,6 +368,30 @@ pub async fn diagnose_rule(
         }
     };
 
+    // A regular user may only diagnose a rule that is live for them: a paused,
+    // revoked, expired or over-quota rule must not keep dispatching probes to
+    // (and revealing) node infrastructure the user no longer has access to.
+    if !user.admin {
+        match crate::service::rules::rule_is_live_for_owner(state.db.as_ref(), &rule).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return Json(ApiResponse {
+                    code: 403,
+                    message: "规则未生效（已暂停、未授权或账户受限），无法诊断".into(),
+                    data: None,
+                })
+            }
+            Err(e) => {
+                tracing::error!("diagnose_rule {}: eligibility check failed: {}", rule_id, e);
+                return Json(ApiResponse {
+                    code: 500,
+                    message: "database error".into(),
+                    data: None,
+                });
+            }
+        }
+    }
+
     // v0.4.9: diagnosis is TCP-only. Reject a pure-UDP rule before doing any
     // work — there's no TCP listener to probe and UDP liveness can't be
     // verified cheaply. (tcp_udp rules are fine: they have a TCP listener.)
@@ -361,26 +439,25 @@ pub async fn diagnose_rule(
         vec![rule.device_group_in]
     };
 
-    // 3. Enumerate nodes across all hop groups. Each row carries its group_id
-    //    so send_node can target the correct WS connection map.
+    // 3. Enumerate nodes across all hop groups. Every node is identified by
+    //    (group_id, node_id): node_id is self-reported, so the same string in
+    //    two groups is two different identities.
     //
     // Use ResourceScope::All for group name lookup: a regular user may diagnose
     // a rule on an admin-owned shared group (name is display-only; the rule's
-    // owner was already validated above).
-    let mut nodes: Vec<NodeStatusRow> = Vec::new();
-    // node_id → group_id for dispatch (a node_id is unique per machine; if the
-    // same node ever appeared in two groups we'd keep the first).
-    let mut node_group: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    // owner was already validated above). A hidden group's name and node
+    // addresses are not shown to regular users.
+    let mut nodes: Vec<(i64, NodeStatusRow)> = Vec::new();
     for gid in &hop_group_ids {
-        let group_name = match crate::db::repo::GroupRepository::find_by_id(
+        let (group_name, hidden) = match crate::db::repo::GroupRepository::find_by_id(
             state.db.as_ref(),
             *gid,
             &ResourceScope::All,
         )
         .await
         {
-            Ok(Some(g)) => g.name,
-            Ok(None) => format!("#{gid}"),
+            Ok(Some(g)) => (g.name, g.hidden),
+            Ok(None) => (format!("#{gid}"), false),
             Err(e) => {
                 tracing::error!("diagnose_rule {}: group find_by_id failed: {}", rule_id, e);
                 return Json(ApiResponse {
@@ -390,7 +467,13 @@ pub async fn diagnose_rule(
                 });
             }
         };
-        let group_nodes = match group_node_statuses(&state, *gid, group_name).await {
+        let redact = hidden && !user.admin;
+        let display_name = if redact {
+            "隐藏线路".to_string()
+        } else {
+            group_name
+        };
+        let group_nodes = match group_node_statuses(&state, *gid, display_name).await {
             Ok(n) => n,
             Err(e) => {
                 tracing::error!(
@@ -406,9 +489,11 @@ pub async fn diagnose_rule(
                 });
             }
         };
-        for n in group_nodes {
-            node_group.entry(n.node_id.clone()).or_insert(*gid);
-            nodes.push(n);
+        for mut n in group_nodes {
+            if redact {
+                n.public_ip = None;
+            }
+            nodes.push((*gid, n));
         }
     }
 
@@ -416,30 +501,35 @@ pub async fn diagnose_rule(
     //    - version < 0.4.14: the node has no X-Node-ID, so it can't be targeted
     //      by directed diagnosis even with a healthy socket → Unsupported
     //      ("please upgrade"), NOT a misleading "control channel offline".
-    //    - recent enough but no live WS connection → ControlChannelOffline.
+    //    - recent enough but no live WS connection IN ITS OWN GROUP →
+    //      ControlChannelOffline.
     //    - recent + online → a dispatch candidate.
-    //
-    // Online set is the UNION of every hop group's live WS connections.
-    let mut online: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut online_by_group: std::collections::HashMap<i64, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
     for gid in &hop_group_ids {
-        online.extend(state.node_connections.online_node_ids(*gid).await);
+        online_by_group.insert(*gid, state.node_connections.online_node_ids(*gid).await);
     }
-    let mut candidates: Vec<String> = Vec::new();
+    let empty = std::collections::HashSet::new();
+    let mut candidates: Vec<NodeKey> = Vec::new();
     let mut unsupported: Vec<NodeDiagnoseStatus> = Vec::new();
     let mut offline: Vec<NodeDiagnoseStatus> = Vec::new();
-    for n in &nodes {
-        let directed_ok = node_supports_directed_diagnose(n.node_version.as_deref());
-        let ws_online = online.contains(&n.node_id);
+    for (gid, n) in &nodes {
+        let online = online_by_group.get(gid).unwrap_or(&empty);
         tracing::debug!(
             rule_id,
+            group_id = gid,
             node_id = %n.node_id,
             raw_node_version = ?n.node_version,
-            directed_ok,
-            ws_online,
+            ws_online = online.contains(&n.node_id),
             "diagnose classification"
         );
-        match classify_node(n, &online) {
-            ClassifyOutcome::Candidate(nid) => candidates.push(nid),
+        match classify_node(n, online) {
+            ClassifyOutcome::Candidate(nid) => {
+                let key = (*gid, nid);
+                if !candidates.contains(&key) {
+                    candidates.push(key);
+                }
+            }
             ClassifyOutcome::Status(s) => match s {
                 NodeDiagnoseStatus::Unsupported { .. } => unsupported.push(s),
                 _ => offline.push(s),
@@ -467,56 +557,54 @@ pub async fn diagnose_rule(
         }));
     }
 
-    // 6. Register the run + dispatch a DIRECTED probe to each candidate
-    //    (send_node, not send_group). Track which sends actually reached a live
-    //    connection: the WS can drop between the online check above and
-    //    send_node here (returns 0). Such a node is reclassified
-    //    ControlChannelOffline and PRUNED from the run's expected set, so it
-    //    never holds the wait open for a reply that will never come (the
-    //    disconnect-race that previously caused a false 8s "timeout").
-    let (request_id, challenge) = state.diagnose.start(rule_id, candidates.clone()).await;
-    let msg = serde_json::to_string(&DiagnoseRuleMessage::new(
-        request_id.clone(),
-        rule_id,
-        challenge,
-    ))
-    .expect("diagnose-rule message is serializable");
-    let mut expected: Vec<String> = Vec::new();
-    // Index nodes by node_id so the send loop can carry group_name/public_ip
-    // onto any reclassified ControlChannelOffline (the candidates vec only
-    // holds node_id strings).
-    let node_by_id: std::collections::HashMap<&str, &NodeStatusRow> =
-        nodes.iter().map(|n| (n.node_id.as_str(), n)).collect();
-    for nid in &candidates {
-        let row = node_by_id.get(nid.as_str()).copied();
-        let Some(&gid) = node_group.get(nid) else {
-            offline.push(NodeDiagnoseStatus::ControlChannelOffline {
-                node_id: nid.clone(),
-                group_name: row.map(|r| r.group_name.clone()).unwrap_or_default(),
-                public_ip: row.and_then(|r| r.public_ip.clone()),
-            });
-            continue;
-        };
-        if state.node_connections.send_node(gid, nid, &msg).await > 0 {
-            expected.push(nid.clone());
+    // 6. Register the run + dispatch a DIRECTED probe (own challenge) to each
+    //    candidate. The guard removes the run when this handler returns OR is
+    //    cancelled because the client disconnected, so abandoned requests
+    //    cannot accumulate registry entries.
+    let (guard, challenges) = match state
+        .diagnose
+        .start(rule_id, user.user_id, candidates.clone())
+    {
+        Ok(v) => v,
+        Err(DiagnoseStartError::Busy) => {
+            return Json(ApiResponse {
+                code: 429,
+                message: "诊断进行中，请稍后再试".into(),
+                data: None,
+            })
+        }
+    };
+    let request_id = guard.request_id.clone();
+    let node_by_key: std::collections::HashMap<(i64, &str), &NodeStatusRow> = nodes
+        .iter()
+        .map(|(gid, n)| ((*gid, n.node_id.as_str()), n))
+        .collect();
+    let mut expected: Vec<NodeKey> = Vec::new();
+    for key in &candidates {
+        let row = node_by_key.get(&(key.0, key.1.as_str())).copied();
+        let challenge = challenges.get(key).cloned().unwrap_or_default();
+        let msg = serde_json::to_string(&DiagnoseRuleMessage::new(
+            request_id.clone(),
+            rule_id,
+            challenge,
+        ))
+        .expect("diagnose-rule message is serializable");
+        if state.node_connections.send_node(key.0, &key.1, &msg).await > 0 {
+            expected.push(key.clone());
         } else {
             // Dropped between the online check and the send — treat as offline.
             offline.push(NodeDiagnoseStatus::ControlChannelOffline {
-                node_id: nid.clone(),
+                node_id: key.1.clone(),
                 group_name: row.map(|r| r.group_name.clone()).unwrap_or_default(),
                 public_ip: row.and_then(|r| r.public_ip.clone()),
             });
         }
     }
-    // Prune the run's expected set to ONLY the nodes we actually reached, so
-    // all_received() doesn't wait on a node the probe never got to.
-    let keep: std::collections::HashSet<String> = expected.iter().cloned().collect();
-    state.diagnose.retain_expected(&request_id, &keep).await;
+    let keep: std::collections::HashSet<NodeKey> = expected.iter().cloned().collect();
+    state.diagnose.retain_expected(&request_id, &keep);
 
-    // If every send failed (all WS dropped after the online check), return now
-    // instead of waiting the full deadline for replies that can't arrive.
     if expected.is_empty() {
-        state.diagnose.remove(&request_id).await;
+        drop(guard);
         let mut statuses = unsupported;
         statuses.extend(offline);
         tracing::info!(
@@ -534,38 +622,36 @@ pub async fn diagnose_rule(
         }));
     }
 
-    // 6. Wait for results up to the deadline, polling the registry.
+    // 7. Wait for results up to the deadline, polling the registry.
     let deadline = Instant::now() + DIAGNOSE_TIMEOUT;
     while Instant::now() < deadline {
-        if state.diagnose.all_received(&request_id).await {
+        if state.diagnose.all_received(&request_id) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
-    // Collect results; mark expected nodes that were dispatched but didn't
-    // reply as Timeout.
     let (_, received) = state
         .diagnose
         .snapshot(&request_id)
-        .await
         .unwrap_or((rule_id, Vec::new()));
+    drop(guard);
     let mut statuses: Vec<NodeDiagnoseStatus> = Vec::new();
-    let mut replied: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for r in &received {
-        replied.insert(r.node_id.as_str());
-        let row = node_by_id.get(r.node_id.as_str()).copied();
+    let mut replied: std::collections::HashSet<(i64, String)> = std::collections::HashSet::new();
+    for (gid, r) in &received {
+        replied.insert((*gid, r.node_id.clone()));
+        let row = node_by_key.get(&(*gid, r.node_id.as_str())).copied();
         statuses.push(NodeDiagnoseStatus::Result {
             group_name: row.map(|x| x.group_name.clone()).unwrap_or_default(),
             public_ip: row.and_then(|x| x.public_ip.clone()),
             result: r.clone(),
         });
     }
-    for nid in &expected {
-        if !replied.contains(nid.as_str()) {
-            let row = node_by_id.get(nid.as_str()).copied();
+    for key in &expected {
+        if !replied.contains(key) {
+            let row = node_by_key.get(&(key.0, key.1.as_str())).copied();
             statuses.push(NodeDiagnoseStatus::Timeout {
-                node_id: nid.clone(),
+                node_id: key.1.clone(),
                 group_name: row.map(|x| x.group_name.clone()).unwrap_or_default(),
                 public_ip: row.and_then(|x| x.public_ip.clone()),
             });
@@ -573,10 +659,6 @@ pub async fn diagnose_rule(
     }
     statuses.extend(unsupported);
     statuses.extend(offline);
-
-    // Clean up the run (it's done either way) + opportunistic sweep.
-    state.diagnose.remove(&request_id).await;
-    state.diagnose.sweep().await;
 
     // v0.4.9 audit log: record who ran a diagnose, on which rule, and how many
     // nodes actually replied. This is an SSRF-adjacent capability (directs
@@ -638,60 +720,12 @@ pub async fn receive_diagnose_result(
             });
         }
     };
-    // The rule must involve THIS group: either as the direct inbound group, or
-    // as any hop on a chain rule (entry / mid / exit). This is the node-auth
-    // path (group token verified above), not a user request — use an unscoped
-    // lookup; the group membership check below is the real authorization.
-    let rule = match state
-        .db
-        .find_rule_by_id(req.rule_id, &ResourceScope::All)
-        .await
-    {
-        Ok(Some(r)) => r,
-        Ok(None) => {
-            return Json(ApiResponse {
-                code: 404,
-                message: "Rule not found".into(),
-                data: None,
-            })
-        }
-        Err(e) => {
-            tracing::error!("diagnose_result: find_rule_by_id failed: {}", e);
-            return Json(ApiResponse {
-                code: 500,
-                message: "database error".into(),
-                data: None,
-            });
-        }
-    };
-    let group_on_path = if rule.device_group_in == group.id {
-        true
-    } else if rule.route_mode == "chain" {
-        match state.db.list_rule_hops(req.rule_id).await {
-            Ok(hops) => hops.iter().any(|h| h.device_group_id == group.id),
-            Err(e) => {
-                tracing::error!("diagnose_result: list_rule_hops failed: {}", e);
-                return Json(ApiResponse {
-                    code: 500,
-                    message: "database error".into(),
-                    data: None,
-                });
-            }
-        }
-    } else {
-        false
-    };
-    if !group_on_path {
-        return Json(ApiResponse {
-            code: 403,
-            message: "rule does not belong to this node's group".into(),
-            data: None,
-        });
-    }
-    // Record (rejects unknown request_id / unexpected node_id).
-    let request_id = req.request_id.clone();
-    let accepted = state.diagnose.record(&request_id, req).await;
-    if !accepted {
+    // Authorization is the active run itself: the result must match a run
+    // that dispatched THIS rule to THIS (group, node) with THIS challenge.
+    // No database lookup happens before that check, and every rejection uses
+    // one uniform response, so a node token cannot be used as an oracle for
+    // which rule ids exist in other groups.
+    if !state.diagnose.record(group.id, req) {
         return Json(ApiResponse {
             code: 409,
             message: "diagnose task unknown, expired, or unexpected node".into(),
@@ -874,96 +908,166 @@ mod tests {
         assert_eq!(ip(serde_json::json!({"cpu": 1})), None, "nothing to show");
     }
 
-    #[tokio::test]
-    async fn record_accepts_expected_rejects_unknown_node() {
+    fn key(gid: i64, nid: &str) -> NodeKey {
+        (gid, nid.to_string())
+    }
+
+    #[test]
+    fn record_accepts_expected_rejects_unknown_node() {
         let reg = DiagnoseRegistry::new();
-        let (rid, ch) = reg.start(1, vec!["n1".into(), "n2".into()]).await;
+        let (guard, ch) = reg.start(1, 7, vec![key(10, "n1"), key(10, "n2")]).unwrap();
+        let rid = guard.request_id.clone();
+        assert!(reg.record(
+            10,
+            with_challenge(mk_result(&rid, "n1"), &ch[&key(10, "n1")])
+        ));
+        assert!(reg.record(
+            10,
+            with_challenge(mk_result(&rid, "n2"), &ch[&key(10, "n2")])
+        ));
+        assert!(reg.all_received(&rid), "both expected nodes replied");
         assert!(
-            reg.record(&rid, with_challenge(mk_result(&rid, "n1"), &ch))
-                .await
-        );
-        assert!(
-            reg.record(&rid, with_challenge(mk_result(&rid, "n2"), &ch))
-                .await
-        );
-        assert!(reg.all_received(&rid).await, "both expected nodes replied");
-        // forged node id
-        assert!(
-            !reg.record(&rid, with_challenge(mk_result(&rid, "evil"), &ch))
-                .await,
+            !reg.record(
+                10,
+                with_challenge(mk_result(&rid, "evil"), &ch[&key(10, "n1")])
+            ),
             "result from a node not in the expected set must be rejected"
         );
     }
 
+    /// node_id is self-reported: the same id in another group (another token)
+    /// is a different identity and cannot answer for the real node.
+    #[test]
+    fn record_rejects_same_node_id_from_another_group() {
+        let reg = DiagnoseRegistry::new();
+        let (guard, ch) = reg.start(1, 7, vec![key(10, "n1")]).unwrap();
+        let rid = guard.request_id.clone();
+        let forged = with_challenge(mk_result(&rid, "n1"), &ch[&key(10, "n1")]);
+        assert!(!reg.record(11, forged.clone()), "wrong group token");
+        assert!(reg.record(10, forged));
+    }
+
+    /// Each node gets its own challenge, so a node in the same group cannot
+    /// replay its challenge to forge a sibling's result.
+    #[test]
+    fn challenge_is_per_node() {
+        let reg = DiagnoseRegistry::new();
+        let (guard, ch) = reg.start(1, 7, vec![key(10, "n1"), key(10, "n2")]).unwrap();
+        let rid = guard.request_id.clone();
+        assert_ne!(ch[&key(10, "n1")], ch[&key(10, "n2")]);
+        assert!(!reg.record(
+            10,
+            with_challenge(mk_result(&rid, "n2"), &ch[&key(10, "n1")])
+        ));
+    }
+
+    #[test]
+    fn record_rejects_mismatched_rule_id() {
+        let reg = DiagnoseRegistry::new();
+        let (guard, ch) = reg.start(1, 7, vec![key(10, "n1")]).unwrap();
+        let mut r = with_challenge(mk_result(&guard.request_id, "n1"), &ch[&key(10, "n1")]);
+        r.rule_id = 2;
+        assert!(!reg.record(10, r));
+    }
+
     /// v0.4.14 disconnect-race: a node that was online at the check but whose
-    /// send failed is pruned from the expected set, so all_received() no longer
-    /// waits on it (previously caused a false 8s timeout).
-    #[tokio::test]
-    async fn retain_expected_prunes_unreached_nodes() {
+    /// send failed is pruned from the expected set.
+    #[test]
+    fn retain_expected_prunes_unreached_nodes() {
         let reg = DiagnoseRegistry::new();
-        let (rid, ch) = reg
-            .start(1, vec!["n1".into(), "n2".into(), "n3".into()])
-            .await;
-        // Only n1 + n2 were actually reached by send_node; n3 dropped.
-        let keep: std::collections::HashSet<String> =
-            ["n1".to_string(), "n2".to_string()].into_iter().collect();
-        let remaining = reg.retain_expected(&rid, &keep).await;
-        assert_eq!(remaining, 2, "n3 pruned from expected");
-
-        // n1 + n2 reply → all_received true WITHOUT n3 (no false wait/timeout).
-        reg.record(&rid, with_challenge(mk_result(&rid, "n1"), &ch))
-            .await;
-        reg.record(&rid, with_challenge(mk_result(&rid, "n2"), &ch))
-            .await;
-        assert!(
-            reg.all_received(&rid).await,
-            "run completes once reached nodes reply; pruned node doesn't block"
+        let (guard, ch) = reg
+            .start(1, 7, vec![key(10, "n1"), key(10, "n2"), key(10, "n3")])
+            .unwrap();
+        let rid = guard.request_id.clone();
+        let keep: std::collections::HashSet<NodeKey> =
+            [key(10, "n1"), key(10, "n2")].into_iter().collect();
+        assert_eq!(
+            reg.retain_expected(&rid, &keep),
+            2,
+            "n3 pruned from expected"
         );
+        reg.record(
+            10,
+            with_challenge(mk_result(&rid, "n1"), &ch[&key(10, "n1")]),
+        );
+        reg.record(
+            10,
+            with_challenge(mk_result(&rid, "n2"), &ch[&key(10, "n2")]),
+        );
+        assert!(reg.all_received(&rid));
     }
 
-    #[tokio::test]
-    async fn record_rejects_unknown_request_id() {
+    #[test]
+    fn record_rejects_unknown_request_id() {
         let reg = DiagnoseRegistry::new();
-        assert!(!reg.record("does-not-exist", mk_result("x", "n1")).await);
+        assert!(!reg.record(10, mk_result("does-not-exist", "n1")));
     }
 
-    #[tokio::test]
-    async fn record_rejects_empty_or_mismatched_challenge() {
-        // v0.4.9: a result whose challenge is empty (pre-0.4.9 node / forged
-        // body) or doesn't match the run's challenge is rejected, even when
-        // request_id + node_id are otherwise valid.
+    #[test]
+    fn record_rejects_empty_or_mismatched_challenge() {
         let reg = DiagnoseRegistry::new();
-        let (rid, ch) = reg.start(1, vec!["n1".into()]).await;
-        // Empty challenge → reject (this is what a v0.4.8 node would POST).
+        let (guard, ch) = reg.start(1, 7, vec![key(10, "n1")]).unwrap();
+        let rid = guard.request_id.clone();
         assert!(
-            !reg.record(&rid, mk_result(&rid, "n1")).await,
+            !reg.record(10, mk_result(&rid, "n1")),
             "empty challenge must be rejected"
         );
-        // Wrong challenge → reject.
         assert!(
-            !reg.record(&rid, with_challenge(mk_result(&rid, "n1"), "wrong"))
-                .await,
+            !reg.record(10, with_challenge(mk_result(&rid, "n1"), "wrong")),
             "mismatched challenge must be rejected"
         );
-        // Exact match → accept.
-        assert!(
-            reg.record(&rid, with_challenge(mk_result(&rid, "n1"), &ch))
-                .await
-        );
+        assert!(reg.record(
+            10,
+            with_challenge(mk_result(&rid, "n1"), &ch[&key(10, "n1")])
+        ));
     }
 
-    #[tokio::test]
-    async fn snapshot_preserves_expected_order_and_skips_missing() {
+    #[test]
+    fn snapshot_preserves_expected_order_and_skips_missing() {
         let reg = DiagnoseRegistry::new();
-        let (rid, ch) = reg
-            .start(1, vec!["n1".into(), "n2".into(), "n3".into()])
-            .await;
-        reg.record(&rid, with_challenge(mk_result(&rid, "n2"), &ch))
-            .await;
-        let (rule_id, got) = reg.snapshot(&rid).await.unwrap();
+        let (guard, ch) = reg
+            .start(1, 7, vec![key(10, "n1"), key(10, "n2"), key(10, "n3")])
+            .unwrap();
+        let rid = guard.request_id.clone();
+        reg.record(
+            10,
+            with_challenge(mk_result(&rid, "n2"), &ch[&key(10, "n2")]),
+        );
+        let (rule_id, got) = reg.snapshot(&rid).unwrap();
         assert_eq!(rule_id, 1);
         assert_eq!(got.len(), 1, "only n2 has replied");
-        assert_eq!(got[0].node_id, "n2");
+        assert_eq!(got[0].1.node_id, "n2");
+    }
+
+    /// Dropping the guard (handler finished or HTTP request cancelled)
+    /// removes the run; per-rule and per-user concurrency are bounded.
+    #[test]
+    fn guard_cleans_up_and_concurrency_is_bounded() {
+        let reg = DiagnoseRegistry::new();
+        let (g1, _) = reg.start(1, 7, vec![key(10, "n1")]).unwrap();
+        assert_eq!(
+            reg.start(1, 8, vec![key(10, "n1")]).err(),
+            Some(DiagnoseStartError::Busy),
+            "one run per rule"
+        );
+        let (g2, _) = reg.start(2, 7, vec![key(10, "n1")]).unwrap();
+        assert_eq!(
+            reg.start(3, 7, vec![key(10, "n1")]).err(),
+            Some(DiagnoseStartError::Busy),
+            "per-user cap"
+        );
+        assert_eq!(reg.len(), 2);
+        drop(g1);
+        drop(g2);
+        assert_eq!(reg.len(), 0);
+        for rule in 0..MAX_ACTIVE_RUNS as i64 {
+            std::mem::forget(reg.start(100 + rule, 1000 + rule, vec![]).unwrap());
+        }
+        assert_eq!(
+            reg.start(9, 9, vec![]).err(),
+            Some(DiagnoseStartError::Busy),
+            "global cap"
+        );
     }
 
     #[tokio::test]

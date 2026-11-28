@@ -349,8 +349,7 @@ impl TrafficRepository for PgRepository {
                (node_id, group_id, hour_ts, samples, cpu_sum, cpu_max,
                 mem_sum, mem_max, conn_sum, conn_max)
              VALUES ($1, $2, $3, 1, $4, $5, $6, $7, $8, $9)
-             ON CONFLICT (node_id, hour_ts) DO UPDATE SET
-               group_id = EXCLUDED.group_id,
+             ON CONFLICT (group_id, node_id, hour_ts) DO UPDATE SET
                samples = node_metrics_history.samples + 1,
                cpu_sum = node_metrics_history.cpu_sum + EXCLUDED.cpu_sum,
                cpu_max = GREATEST(node_metrics_history.cpu_max, EXCLUDED.cpu_max),

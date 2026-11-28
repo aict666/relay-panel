@@ -88,6 +88,9 @@ if [ ! -f .env ]; then
     info "Generating secrets into .env ..."
     JWT_SECRET=$(openssl rand -hex 32)
     PANEL_KEY=$(openssl rand -hex 16)
+    # Create the file 0600 BEFORE any secret is written: chmod-after-write
+    # leaves a window in which other local users can read it.
+    ( umask 077 && : > .env )
     cat > .env <<EOF
 JWT_SECRET=${JWT_SECRET}
 PANEL_KEY=${PANEL_KEY}
@@ -360,8 +363,11 @@ is_plausible_domain() {
 # Persist a KEY=VALUE into .env, replacing an existing line if present and
 # appending otherwise. This avoids duplicate keys across repeated deploy runs.
 env_set() {
-    local key="$1" value="$2" found=0
+    local key="$1" value="$2" found=0 tmp
     if [ -f .env ]; then
+        # mktemp creates the temp file 0600 in this directory, so secrets are
+        # never readable by other local users while it is being rewritten.
+        tmp="$(mktemp .env.tmp.XXXXXX)"
         while IFS= read -r line || [ -n "$line" ]; do
             case "$line" in
                 "${key}="*)
@@ -372,12 +378,14 @@ env_set() {
                     printf '%s\n' "$line"
                     ;;
             esac
-        done < .env > .env.tmp
+        done < .env > "$tmp"
         if [ "$found" -eq 0 ]; then
-            printf '%s=%s\n' "$key" "$value" >> .env.tmp
+            printf '%s=%s\n' "$key" "$value" >> "$tmp"
         fi
-        mv .env.tmp .env
+        chmod 600 "$tmp"
+        mv "$tmp" .env
     else
+        ( umask 077 && : > .env )
         printf '%s=%s\n' "$key" "$value" > .env
     fi
     chmod 600 .env
@@ -549,6 +557,10 @@ case "${RELAYPANEL_WEB_MODE}:${REVERSE_PROXY_EXTERNAL:-0}" in
     *)                         RELAYPANEL_PANEL_PORT_BINDING="127.0.0.1:18888" ;;
 esac
 export RELAYPANEL_PANEL_PORT_BINDING
+# Persist the resolved binding: a later raw `docker compose up` / reboot /
+# systemd restart reads .env, and without this it would fall back to the
+# compose default and re-expose the panel on 0.0.0.0:18888 in proxy modes.
+env_set RELAYPANEL_PANEL_PORT_BINDING "$RELAYPANEL_PANEL_PORT_BINDING"
 export RELAYPANEL_DOMAIN
 export PUBLIC_PANEL_URL
 export REVERSE_PROXY_EXTERNAL

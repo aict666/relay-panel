@@ -16,6 +16,11 @@ use relay_shared::protocol::TrafficEntry;
 use sqlx::sqlite::SqlitePoolOptions;
 
 #[tokio::test]
+async fn free_plan_single_claim_contract() {
+    crate::db::billing_contract::free_plan_single_claim_contract(&repo().await).await;
+}
+
+#[tokio::test]
 async fn prepaid_downtime_and_suspension_contract() {
     crate::db::billing_contract::prepaid_downtime_and_suspension_contract(&repo().await).await;
 }
@@ -3572,6 +3577,27 @@ async fn change_own_password_bumps_version_and_clears_must_change() {
         0,
         "a request that verified the previous hash must not overwrite the new password"
     );
+}
+
+/// revoke_sessions (server-side logout) bumps token_version only.
+#[tokio::test]
+async fn revoke_sessions_bumps_token_version() {
+    let db = repo().await;
+    sqlx::query(
+        "INSERT INTO users (id, username, password, admin, token_version, must_change_password) \
+         VALUES (2, 'u2', 'pw', 0, 4, 0)",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(db.revoke_sessions(2).await.unwrap(), 1);
+    let s = db.find_auth_state_by_id(2).await.unwrap().unwrap();
+    assert_eq!(s.1, 5, "token_version must increment");
+    assert_eq!(
+        db.find_password_by_id(2).await.unwrap().as_deref(),
+        Some("pw")
+    );
+    assert_eq!(db.revoke_sessions(999).await.unwrap(), 0);
 }
 
 /// admin_reset_password bumps token_version and sets must_change_password
@@ -7164,6 +7190,29 @@ async fn tunnel_entry_move_keeps_a_scoped_drain_and_billing_lease() {
 
     // A control-plane stop must prevent lease renewal immediately, but the
     // already-issued lease remains an accounting receipt until its TTL expires
+    // Absolute ceiling: once the lease is older than MAX_ENTRY_DRAIN_LEASE_SECS
+    // a retired node can no longer renew it, however long its stream lives.
+    sqlx::query(
+        "UPDATE forward_rule_retired_entries SET created_at=datetime('now','-2 hours') WHERE rule_id=?",
+    )
+    .bind(rule_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        db.renew_draining_tunnel_rule_ids_for_group(721, &[rule_id])
+            .await
+            .unwrap(),
+        0,
+        "drain lease renewal is capped by its absolute lifetime"
+    );
+    sqlx::query(
+        "UPDATE forward_rule_retired_entries SET created_at=datetime('now') WHERE rule_id=?",
+    )
+    .bind(rule_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
     // so the node can flush bytes accepted before it observed the stop.
     sqlx::query("UPDATE forward_rules SET paused=1 WHERE id=?")
         .bind(rule_id)

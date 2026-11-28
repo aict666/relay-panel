@@ -19,8 +19,27 @@ use tokio::sync::{mpsc, RwLock};
 /// such a connection still receives config_changed broadcasts but cannot be
 /// targeted by directed diagnosis.
 struct ConnEntry {
-    tx: mpsc::UnboundedSender<String>,
+    tx: mpsc::Sender<String>,
     node_id: Option<String>,
+}
+
+/// Per-socket push queue depth. Pushes are tiny control messages; a socket
+/// that cannot drain this many is a stalled or slow-reading peer and is
+/// disconnected (it reconnects and resyncs) instead of growing panel memory.
+pub const PUSH_QUEUE_CAP: usize = 64;
+/// Live control connections accepted per device group.
+pub const MAX_CONNS_PER_GROUP: usize = 512;
+/// Upper bound for one inbound WebSocket message / frame from a node.
+pub const MAX_WS_MESSAGE_BYTES: usize = 1 << 20;
+
+/// Insert a connection. A node_id is unique within its group: a newer socket
+/// claiming the same node_id REPLACES the older one (its sender is dropped,
+/// which closes it), so directed commands never fan out to two sockets.
+fn insert_conn(conns: &mut GroupConns, conn_id: u64, entry: ConnEntry) {
+    if let Some(node_id) = entry.node_id.as_deref() {
+        conns.retain(|_, e| e.node_id.as_deref() != Some(node_id));
+    }
+    conns.insert(conn_id, entry);
 }
 /// Per-group map of live connection senders.
 type GroupConns = HashMap<u64, ConnEntry>;
@@ -64,15 +83,14 @@ impl NodeConnections {
         &self,
         group_id: i64,
         node_id: Option<String>,
-    ) -> (u64, mpsc::UnboundedReceiver<String>) {
+    ) -> (u64, mpsc::Receiver<String>) {
         let conn_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::unbounded_channel();
-        self.inner
-            .write()
-            .await
-            .entry(group_id)
-            .or_default()
-            .insert(conn_id, ConnEntry { tx, node_id });
+        let (tx, rx) = mpsc::channel(PUSH_QUEUE_CAP);
+        insert_conn(
+            self.inner.write().await.entry(group_id).or_default(),
+            conn_id,
+            ConnEntry { tx, node_id },
+        );
         (conn_id, rx)
     }
 
@@ -95,7 +113,7 @@ impl NodeConnections {
         group_id: i64,
         node_id: Option<String>,
         expected_generation: u64,
-    ) -> Option<(u64, mpsc::UnboundedReceiver<String>)> {
+    ) -> Option<(u64, mpsc::Receiver<String>)> {
         let generations = self.generations.read().await;
         let current = generations.get(&group_id).copied().unwrap_or(0);
         if current != expected_generation {
@@ -103,13 +121,19 @@ impl NodeConnections {
         }
 
         let conn_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::unbounded_channel();
-        self.inner
-            .write()
-            .await
-            .entry(group_id)
-            .or_default()
-            .insert(conn_id, ConnEntry { tx, node_id });
+        let (tx, rx) = mpsc::channel(PUSH_QUEUE_CAP);
+        let mut map = self.inner.write().await;
+        let conns = map.entry(group_id).or_default();
+        let replaces = node_id
+            .as_deref()
+            .is_some_and(|nid| conns.values().any(|e| e.node_id.as_deref() == Some(nid)));
+        if conns.len() >= MAX_CONNS_PER_GROUP && !replaces {
+            drop(map);
+            drop(generations);
+            return None;
+        }
+        insert_conn(conns, conn_id, ConnEntry { tx, node_id });
+        drop(map);
         drop(generations);
         Some((conn_id, rx))
     }
@@ -130,7 +154,7 @@ impl NodeConnections {
     pub async fn broadcast_all(&self, msg: &str) {
         let mut map = self.inner.write().await;
         for conns in map.values_mut() {
-            conns.retain(|_, e| e.tx.send(msg.to_string()).is_ok());
+            conns.retain(|_, e| e.tx.try_send(msg.to_string()).is_ok());
         }
     }
 
@@ -148,7 +172,7 @@ impl NodeConnections {
         };
         let mut sent = 0usize;
         conns.retain(|_, e| {
-            if e.tx.send(msg.to_string()).is_ok() {
+            if e.tx.try_send(msg.to_string()).is_ok() {
                 sent += 1;
                 true
             } else {
@@ -176,11 +200,11 @@ impl NodeConnections {
             if e.node_id.as_deref() != Some(node_id) {
                 return true; // not the target node — leave untouched
             }
-            if e.tx.send(msg.to_string()).is_ok() {
+            if e.tx.try_send(msg.to_string()).is_ok() {
                 sent += 1;
                 true
             } else {
-                false // target but dead — prune
+                false // target dead or not draining its queue — prune
             }
         });
         if conns.is_empty() {
@@ -254,7 +278,11 @@ impl NodeConnections {
         if entry.node_id.is_some() {
             return false;
         }
-        entry.node_id = Some(node_id);
+        entry.node_id = Some(node_id.clone());
+        // Same replacement rule as registration: one live socket per node_id.
+        if let Some(conns) = map.get_mut(&group_id) {
+            conns.retain(|id, e| *id == conn_id || e.node_id.as_deref() != Some(node_id.as_str()));
+        }
         true
     }
 
@@ -359,17 +387,19 @@ pub async fn node_ws_handler(
     // upgrade handler returns. The pool snapshot is shared read-only.
     let db = state.db.clone();
 
-    ws.on_upgrade(move |socket| {
-        handle_node_ws(
-            socket,
-            group_id,
-            node_id,
-            token,
-            db,
-            state.node_connections,
-            protocol_compatible,
-        )
-    })
+    ws.max_message_size(MAX_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_WS_MESSAGE_BYTES)
+        .on_upgrade(move |socket| {
+            handle_node_ws(
+                socket,
+                group_id,
+                node_id,
+                token,
+                db,
+                state.node_connections,
+                protocol_compatible,
+            )
+        })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -854,6 +884,33 @@ mod tests {
     /// send_node to a node that has no live connection returns 0 (control
     /// channel offline) — the diagnose path turns this into an immediate
     /// "offline" instead of waiting for a timeout.
+    /// A second socket claiming an existing node_id replaces the first, so a
+    /// token holder impersonating a node cannot receive (intercept) the real
+    /// node's directed commands alongside it.
+    #[tokio::test]
+    async fn duplicate_node_id_replaces_older_socket() {
+        let conns = NodeConnections::new();
+        let (_, mut rx_old) = conns.register(1, Some("node-a".into())).await;
+        let (_, mut rx_new) = conns.register(1, Some("node-a".into())).await;
+        assert_eq!(conns.send_node(1, "node-a", "probe").await, 1);
+        assert_eq!(rx_new.recv().await.as_deref(), Some("probe"));
+        assert!(rx_old.recv().await.is_none(), "older socket was closed");
+    }
+
+    /// A socket that stops draining its queue is disconnected instead of
+    /// growing panel memory without bound.
+    #[tokio::test]
+    async fn stalled_socket_is_pruned_when_queue_fills() {
+        let conns = NodeConnections::new();
+        let (_, _rx_stalled) = conns.register(1, Some("node-a".into())).await;
+        for _ in 0..PUSH_QUEUE_CAP {
+            conns.broadcast_all("x").await;
+        }
+        assert_eq!(conns.group_conn_count(1).await, 1);
+        conns.broadcast_all("overflow").await;
+        assert_eq!(conns.group_conn_count(1).await, 0);
+    }
+
     #[tokio::test]
     async fn send_node_unknown_node_returns_zero() {
         let conns = NodeConnections::new();

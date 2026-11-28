@@ -28,11 +28,42 @@ pub async fn list_rules(
         _ => user.resource_scope(),
     };
     match state.db.list_rules(&scope).await {
-        Ok(rules) => Json(ApiResponse::success(rules)),
+        Ok(mut rules) => {
+            if !user.admin {
+                for rule in &mut rules {
+                    redact_rule_for_tenant(rule);
+                }
+            }
+            Json(ApiResponse::success(rules))
+        }
         Err(e) => {
             tracing::error!("list_rules: db error: {}", e);
             Json(err(500, "数据库错误"))
         }
+    }
+}
+
+/// Strip node-internal topology from a rule shown to its (non-admin) owner.
+///
+/// Inter-node relay / UoT ports and next-hop dial addresses are
+/// administrator infrastructure, not part of the tenant's public endpoint,
+/// and a preset tunnel that is no longer shared must not keep exposing its
+/// live (possibly edited) path. The owner keeps everything they configured:
+/// the entry listen port, targets, and each hop's group id / name.
+pub(crate) fn redact_rule_for_tenant(rule: &mut ForwardRule) {
+    for hop in &mut rule.hops {
+        hop.connect_host = None;
+        hop.tunnel_port = None;
+        if hop.position > 0 {
+            hop.listen_port = 0;
+        }
+    }
+    if rule.tunnel_shared == Some(false) {
+        rule.tunnel_hops.clear();
+    }
+    for hop in &mut rule.tunnel_hops {
+        hop.connect_host = None;
+        hop.listen_port = None;
     }
 }
 

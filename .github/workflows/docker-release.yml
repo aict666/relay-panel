@@ -37,6 +37,9 @@ env:
 
 jobs:
   quality:
+    # A manual dispatch may publish only from the protected default branch;
+    # every later job needs this one, so an unreviewed-branch dispatch stops here.
+    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
     uses: ./.github/workflows/ci.yml
 
   build-frontend:

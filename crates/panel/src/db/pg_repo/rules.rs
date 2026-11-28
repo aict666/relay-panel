@@ -1825,7 +1825,7 @@ impl RuleRepository for PgRepository {
                              (u.all_device_groups=TRUE OR EXISTS(SELECT 1 FROM user_device_groups udg \
                                WHERE udg.user_id=u.id AND udg.device_group_id=$2)))) \
                          ON CONFLICT(rule_id,tunnel_id,device_group_id) DO UPDATE \
-                           SET expires_at=excluded.expires_at",
+                           SET expires_at=excluded.expires_at,created_at=excluded.created_at",
                     )
                     .bind(source_tunnel_id)
                     .bind(old_group)

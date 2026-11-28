@@ -873,6 +873,22 @@ impl PlanRepository for SqliteRepository {
             let _ = tx.rollback().await;
             return Err(BuyPlanError::UserPlanChanged);
         }
+        // A zero-price plan bought through the self-service shop
+        // (require_visible) is a one-time grant per user: repeated "purchases"
+        // would otherwise stack unlimited quota/expiry and prepaid cycles for
+        // free. BEGIN IMMEDIATE serializes concurrent purchases here.
+        if require_visible && price_cents == 0 {
+            let claimed: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM orders WHERE user_id = ? AND plan_id = ?")
+                    .bind(user_id)
+                    .bind(plan_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if claimed > 0 {
+                let _ = tx.rollback().await;
+                return Err(BuyPlanError::FreePlanAlreadyClaimed);
+            }
+        }
 
         // Decimal math in integer cents (no floats). balance_to_cents returns
         // None on a non-canonical string — treat that as a data-integrity fault

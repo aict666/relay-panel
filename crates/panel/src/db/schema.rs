@@ -373,7 +373,7 @@ CREATE TABLE IF NOT EXISTS node_metrics_history (
     mem_max REAL NOT NULL DEFAULT 0,
     conn_sum INTEGER NOT NULL DEFAULT 0,
     conn_max INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (node_id, hour_ts)
+    PRIMARY KEY (group_id, node_id, hour_ts)
 );
 CREATE INDEX IF NOT EXISTS idx_node_metrics_hour ON node_metrics_history(hour_ts);
 CREATE INDEX IF NOT EXISTS idx_node_metrics_group ON node_metrics_history(group_id, hour_ts);
@@ -1958,7 +1958,7 @@ pub async fn run_migrations(pool: &sqlx::SqlitePool) -> Result<(), sqlx::Error> 
             mem_max REAL NOT NULL DEFAULT 0,
             conn_sum INTEGER NOT NULL DEFAULT 0,
             conn_max INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (node_id, hour_ts)
+            PRIMARY KEY (group_id, node_id, hour_ts)
         )",
     )
     .execute(pool)
@@ -2290,6 +2290,67 @@ pub async fn run_migrations(pool: &sqlx::SqlitePool) -> Result<(), sqlx::Error> 
             sqlx::query("UPDATE users SET registration_plan_id=plan_id,plan_id=NULL,plan_expire_at=NULL,plan_source='pending',plan_auto_renew=0,plan_auto_renew_price=NULL,plan_auto_renew_revision=NULL,plan_auto_renew_retry_at=NULL WHERE admin=0 AND plan_source='legacy' AND all_device_groups=0 AND traffic_used=0 AND EXISTS(SELECT 1 FROM plans p WHERE p.id=users.plan_id AND CAST(p.price AS NUMERIC)>0) AND NOT EXISTS(SELECT 1 FROM orders o WHERE o.user_id=users.id) AND NOT EXISTS(SELECT 1 FROM user_device_groups g WHERE g.user_id=users.id) AND NOT EXISTS(SELECT 1 FROM forward_rules r WHERE r.uid=users.id)")
                 .execute(pool).await?;
         }
+    }
+
+    // ── Migration 64: node metrics are scoped by group ──
+    //
+    // node_id is self-reported by any holder of a group token. Keying hourly
+    // metrics by (node_id, hour_ts) let one group overwrite and re-attribute
+    // another group's node history; the key now includes group_id.
+    let metrics_group_in_pk: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('node_metrics_history')
+         WHERE name = 'group_id' AND pk > 0",
+    )
+    .fetch_one(pool)
+    .await?;
+    let metrics_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='node_metrics_history')",
+    )
+    .fetch_one(pool)
+    .await?;
+    if metrics_exists && metrics_group_in_pk == 0 {
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            "CREATE TABLE node_metrics_history_m64 (
+                node_id TEXT NOT NULL,
+                group_id INTEGER NOT NULL DEFAULT 0,
+                hour_ts TEXT NOT NULL,
+                samples INTEGER NOT NULL DEFAULT 0,
+                cpu_sum REAL NOT NULL DEFAULT 0,
+                cpu_max REAL NOT NULL DEFAULT 0,
+                mem_sum REAL NOT NULL DEFAULT 0,
+                mem_max REAL NOT NULL DEFAULT 0,
+                conn_sum INTEGER NOT NULL DEFAULT 0,
+                conn_max INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (group_id, node_id, hour_ts)
+            )",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO node_metrics_history_m64
+                (node_id, group_id, hour_ts, samples, cpu_sum, cpu_max,
+                 mem_sum, mem_max, conn_sum, conn_max)
+             SELECT node_id, group_id, hour_ts, samples, cpu_sum, cpu_max,
+                    mem_sum, mem_max, conn_sum, conn_max
+             FROM node_metrics_history",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DROP TABLE node_metrics_history")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("ALTER TABLE node_metrics_history_m64 RENAME TO node_metrics_history")
+            .execute(&mut *tx)
+            .await?;
+        for idx in [
+            "CREATE INDEX idx_node_metrics_hour ON node_metrics_history(hour_ts)",
+            "CREATE INDEX idx_node_metrics_group ON node_metrics_history(group_id, hour_ts)",
+        ] {
+            sqlx::query(idx).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        tracing::info!("Migration 64: node metrics key includes group_id");
     }
 
     Ok(())

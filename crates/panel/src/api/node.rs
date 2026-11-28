@@ -49,91 +49,13 @@ pub(crate) fn extract_config_protocol_version(headers: &HeaderMap) -> Option<u32
         .and_then(|s| s.parse::<u32>().ok())
 }
 
-/// Parse the address forms commonly emitted by reverse proxies:
-///
-/// - `203.0.113.7`
-/// - `203.0.113.7:43210`
-/// - `[2001:db8::7]:43210`
-/// - `for="[2001:db8::7]:43210"` (RFC 7239 Forwarded)
-fn parse_forwarded_ip(value: &str) -> Option<IpAddr> {
-    let mut value = value.trim();
-    if value
-        .get(..4)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("for="))
-    {
-        value = &value[4..];
-    }
-    value = value.trim().trim_matches('"');
-    if value.eq_ignore_ascii_case("unknown") || value.starts_with('_') {
-        return None;
-    }
-    value
-        .parse::<IpAddr>()
-        .ok()
-        .or_else(|| value.parse::<SocketAddr>().ok().map(|addr| addr.ip()))
-        .or_else(|| {
-            value
-                .strip_prefix('[')
-                .and_then(|v| v.strip_suffix(']'))
-                .and_then(|v| v.parse::<IpAddr>().ok())
-        })
-}
-
 /// Resolve the IP used by the node's actual `report_status` path.
 ///
-/// Reverse-proxy headers take precedence because the panel's TCP peer is then
-/// the proxy/container address. The direct socket peer is the final fallback.
-/// Only an authenticated node report is persisted, so accepting these headers
-/// does not create an unauthenticated status-write path.
+/// Forwarded headers are honored only from a trusted reverse proxy (see
+/// [`crate::api::client_ip`]); a node connecting directly cannot spoof the
+/// panel-observed address with `X-Forwarded-For` / `CF-Connecting-IP`.
 pub(crate) fn extract_report_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> Option<IpAddr> {
-    // Cloudflare terminates the client connection before an origin proxy, so
-    // this is the only header that still identifies the node in that topology.
-    for value in headers.get_all("cf-connecting-ip") {
-        if let Ok(value) = value.to_str() {
-            if let Some(ip) = parse_forwarded_ip(value) {
-                return Some(ip);
-            }
-        }
-    }
-
-    // RFC 7239: use the first valid `for=` hop (the original client).
-    for value in headers.get_all("forwarded") {
-        let Ok(value) = value.to_str() else { continue };
-        for hop in value.split(',') {
-            for parameter in hop.split(';') {
-                if parameter
-                    .trim()
-                    .get(..4)
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("for="))
-                {
-                    if let Some(ip) = parse_forwarded_ip(parameter) {
-                        return Some(ip);
-                    }
-                }
-            }
-        }
-    }
-
-    // Nginx/Caddy convention. The left-most valid entry is the original
-    // client; later entries are intermediary proxies.
-    for value in headers.get_all("x-forwarded-for") {
-        let Ok(value) = value.to_str() else { continue };
-        for hop in value.split(',') {
-            if let Some(ip) = parse_forwarded_ip(hop) {
-                return Some(ip);
-            }
-        }
-    }
-
-    for value in headers.get_all("x-real-ip") {
-        if let Ok(value) = value.to_str() {
-            if let Some(ip) = parse_forwarded_ip(value) {
-                return Some(ip);
-            }
-        }
-    }
-
-    peer.map(|addr| addr.ip())
+    peer.map(|peer| crate::api::client_ip::resolve_client_ip(headers, peer))
 }
 
 /// v0.4.0: the config-protocol compatibility gate. Returns true if the node's
@@ -697,34 +619,20 @@ mod tests {
     }
 
     #[test]
-    fn report_ip_supports_standard_forwarded_and_socket_fallback() {
+    fn report_ip_ignores_forwarded_headers_from_direct_peer() {
         let mut headers = HeaderMap::new();
-        headers.insert(
-            "forwarded",
-            r#"for="[2001:db8::7]:4711";proto=https"#.parse().unwrap(),
-        );
+        headers.insert("cf-connecting-ip", "198.51.100.8".parse().unwrap());
+        headers.insert("x-forwarded-for", "198.51.100.9".parse().unwrap());
         assert_eq!(
-            extract_report_ip(&headers, Some("10.0.0.2:80".parse().unwrap())),
-            Some("2001:db8::7".parse().unwrap())
+            extract_report_ip(&headers, Some("203.0.113.9:43210".parse().unwrap())),
+            Some("203.0.113.9".parse().unwrap())
         );
-
         assert_eq!(
             extract_report_ip(
                 &HeaderMap::new(),
                 Some("203.0.113.9:43210".parse().unwrap())
             ),
             Some("203.0.113.9".parse().unwrap())
-        );
-    }
-
-    #[test]
-    fn report_ip_uses_cloudflare_original_client_header_first() {
-        let mut headers = HeaderMap::new();
-        headers.insert("cf-connecting-ip", "198.51.100.8".parse().unwrap());
-        headers.insert("x-forwarded-for", "198.51.100.9".parse().unwrap());
-        assert_eq!(
-            extract_report_ip(&headers, Some("10.0.0.2:80".parse().unwrap())),
-            Some("198.51.100.8".parse().unwrap())
         );
     }
 

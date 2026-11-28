@@ -19,7 +19,9 @@ const CAP_WARN_INTERVAL: Duration = Duration::from_secs(60);
 const PROTOCOL_FIRST_BYTE_TIMEOUT: Duration = Duration::from_millis(100);
 const PROTOCOL_HEADER_TIMEOUT: Duration = Duration::from_millis(200);
 const TLS_MAX_PLAINTEXT_RECORD_LEN: u16 = 1 << 14;
-const HTTP_MAX_REQUEST_LINE_LEN: usize = 1024;
+const HTTP_MAX_REQUEST_LINE_LEN: usize = 8192;
+/// Empty lines a client may send before an HTTP request line (RFC 9112 2.2).
+const HTTP_MAX_LEADING_EMPTY_LINES: usize = 8;
 
 #[derive(Clone, Copy, Default)]
 pub struct ProtocolBlockPolicy {
@@ -43,6 +45,11 @@ impl ProtocolBlockPolicy {
 enum ProtocolSniffResult {
     Allow(Vec<u8>),
     Block(BlockedProtocol),
+    /// The client sent nothing within the first-byte window (server-first
+    /// protocols such as SSH/SMTP banners, or a client that simply waits).
+    /// The connection proceeds, but the client's FIRST bytes are still
+    /// inspected before any of them is forwarded upstream.
+    Defer,
 }
 
 /// v1.0.4: serve an ALREADY-BOUND TcpListener. Binding happens in the manager
@@ -234,9 +241,14 @@ async fn handle_tcp_connection(
     connections: Arc<ConnectionTracker>,
     tunnel: Option<TunnelClientConfig>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut deferred_sniff = false;
     let sniffed_prefix = if !protocol_policy.is_empty() {
         match sniff_blocked_protocol(&mut inbound, protocol_policy).await {
             ProtocolSniffResult::Allow(prefix) => prefix,
+            ProtocolSniffResult::Defer => {
+                deferred_sniff = true;
+                Vec::new()
+            }
             ProtocolSniffResult::Block(protocol) => {
                 connections.record_blocked_protocol(protocol, rule_id, client_addr);
                 return Ok(());
@@ -345,6 +357,50 @@ async fn handle_tcp_connection(
     if !sniffed_prefix.is_empty() {
         rate_limit.acquire_upload(prefixed_upload).await;
         super::meter::write_counted(&mut outbound, &sniffed_prefix, meter.as_ref(), true).await?;
+    }
+
+    // Deferred inspection: relay the target's banner (server-first protocols)
+    // while waiting for the client's first bytes WITHOUT a timeout, then
+    // classify those bytes before anything reaches the target. A client can no
+    // longer evade protocol blocking just by waiting out the first-byte window.
+    if deferred_sniff {
+        let mut banner = vec![0u8; 16 * 1024];
+        let mut probe = [0u8; 1];
+        loop {
+            tokio::select! {
+                // peek (not readable()) so a spurious readiness wake-up can
+                // never block the banner relay on a read with no data.
+                peeked = inbound.peek(&mut probe) => {
+                    peeked?;
+                    break;
+                }
+                read = outbound.read(&mut banner) => match read? {
+                    0 => {
+                        let _ = inbound.shutdown().await;
+                        return Ok(());
+                    }
+                    n => {
+                        rate_limit.acquire_download(n as u64).await;
+                        super::meter::write_counted(&mut inbound, &banner[..n], meter.as_ref(), false)
+                            .await?;
+                    }
+                }
+            }
+        }
+        match sniff_client_bytes(&mut inbound, protocol_policy, None).await {
+            ProtocolSniffResult::Block(protocol) => {
+                connections.record_blocked_protocol(protocol, rule_id, client_addr);
+                return Ok(());
+            }
+            ProtocolSniffResult::Allow(prefix) => {
+                if !prefix.is_empty() {
+                    rate_limit.acquire_upload(prefix.len() as u64).await;
+                    super::meter::write_counted(&mut outbound, &prefix, meter.as_ref(), true)
+                        .await?;
+                }
+            }
+            ProtocolSniffResult::Defer => {}
+        }
     }
 
     // getpeername may transiently report ENOTCONN on a cookie-hit TFO socket
@@ -475,25 +531,36 @@ async fn sniff_blocked_protocol(
     inbound: &mut TcpStream,
     policy: ProtocolBlockPolicy,
 ) -> ProtocolSniffResult {
+    sniff_client_bytes(inbound, policy, Some(PROTOCOL_FIRST_BYTE_TIMEOUT)).await
+}
+
+/// Classify the client's first bytes. `first_byte_timeout = None` waits for
+/// the first byte indefinitely (used after the deferred banner phase, when
+/// the socket is already readable).
+async fn sniff_client_bytes(
+    inbound: &mut TcpStream,
+    policy: ProtocolBlockPolicy,
+    first_byte_timeout: Option<Duration>,
+) -> ProtocolSniffResult {
     let mut first_byte = [0u8; 1];
-    let first = match tokio::time::timeout(
-        PROTOCOL_FIRST_BYTE_TIMEOUT,
-        inbound.read(&mut first_byte),
-    )
-    .await
-    {
-        Err(_) => return ProtocolSniffResult::Allow(Vec::new()),
+    let read = match first_byte_timeout {
+        Some(limit) => match tokio::time::timeout(limit, inbound.read(&mut first_byte)).await {
+            Err(_) => return ProtocolSniffResult::Defer,
+            Ok(result) => result,
+        },
+        None => inbound.read(&mut first_byte).await,
+    };
+    match read {
         // EOF only closes the client's upload direction. The peer may
         // still be waiting for a server-first banner, so preserve normal
         // half-close semantics and let the forwarding path propagate EOF.
-        Ok(Ok(0)) => return ProtocolSniffResult::Allow(Vec::new()),
-        Ok(Ok(n)) => n,
+        Ok(0) => return ProtocolSniffResult::Allow(Vec::new()),
+        Ok(_) => {}
         // A read error is not evidence of a blocked protocol. Treat it as
         // fail-open; the normal forwarding path will surface a terminal socket
         // error if the connection is no longer usable.
-        Ok(Err(_)) => return ProtocolSniffResult::Allow(Vec::new()),
-    };
-    debug_assert_eq!(first, 1);
+        Err(_) => return ProtocolSniffResult::Allow(Vec::new()),
+    }
 
     if policy.tls && first_byte[0] == 0x16 {
         return sniff_tls_client_hello(inbound, first_byte[0]).await;
@@ -531,21 +598,55 @@ async fn sniff_tls_client_hello(inbound: &mut TcpStream, first_byte: u8) -> Prot
     }
 }
 
+/// Find the first non-empty line, tolerating up to
+/// `HTTP_MAX_LEADING_EMPTY_LINES` leading empty lines and both CRLF and bare
+/// LF terminators. Returns `Some(Some(line))` for a complete line,
+/// `Some(None)` when more bytes are needed, and `None` when the leading
+/// empty-line budget is exhausted (not HTTP).
+fn first_http_line(buffered: &[u8]) -> Option<Option<&[u8]>> {
+    let mut start = 0usize;
+    let mut empty_lines = 0usize;
+    loop {
+        let rest = &buffered[start..];
+        let Some(lf) = rest.iter().position(|byte| *byte == b'\n') else {
+            return Some(None);
+        };
+        let line = rest[..lf].strip_suffix(b"\r").unwrap_or(&rest[..lf]);
+        if !line.is_empty() {
+            return Some(Some(line));
+        }
+        empty_lines += 1;
+        if empty_lines > HTTP_MAX_LEADING_EMPTY_LINES {
+            return None;
+        }
+        start += lf + 1;
+    }
+}
+
 async fn sniff_http_request(inbound: &mut TcpStream, first_byte: u8) -> ProtocolSniffResult {
     let mut buffered = Vec::with_capacity(256);
     buffered.push(first_byte);
     let deadline = tokio::time::sleep(PROTOCOL_HEADER_TIMEOUT);
     tokio::pin!(deadline);
 
-    while buffered.len() < HTTP_MAX_REQUEST_LINE_LEN {
-        if let Some(line_end) = buffered.windows(2).position(|window| window == b"\r\n") {
-            return if is_http_request_line(&buffered[..line_end]) {
-                ProtocolSniffResult::Block(BlockedProtocol::Http)
-            } else {
-                ProtocolSniffResult::Allow(buffered)
-            };
+    loop {
+        // Check after EVERY read, including the read that reaches the cap,
+        // so a request line ending exactly at the limit is still classified.
+        match first_http_line(&buffered) {
+            Some(Some(line)) => {
+                return if is_http_request_line(line) {
+                    ProtocolSniffResult::Block(BlockedProtocol::Http)
+                } else {
+                    ProtocolSniffResult::Allow(buffered)
+                };
+            }
+            None => return ProtocolSniffResult::Allow(buffered),
+            Some(None) => {}
         }
-        let mut chunk = [0u8; 256];
+        if buffered.len() >= HTTP_MAX_REQUEST_LINE_LEN {
+            return ProtocolSniffResult::Allow(buffered);
+        }
+        let mut chunk = [0u8; 1024];
         let remaining = HTTP_MAX_REQUEST_LINE_LEN - buffered.len();
         let read_len = remaining.min(chunk.len());
         tokio::select! {
@@ -557,15 +658,12 @@ async fn sniff_http_request(inbound: &mut TcpStream, first_byte: u8) -> Protocol
             }
         }
     }
-
-    ProtocolSniffResult::Allow(buffered)
 }
 
+/// An HTTP request starts with a method token (any RFC 9110 `tchar`; real
+/// methods are upper-case letters) or, tolerated by servers, empty lines.
 fn is_http_method_initial(byte: u8) -> bool {
-    matches!(
-        byte,
-        b'C' | b'D' | b'G' | b'H' | b'L' | b'M' | b'O' | b'P' | b'T' | b'U'
-    )
+    byte.is_ascii_uppercase() || byte == b'\r' || byte == b'\n'
 }
 
 fn is_http_request_line(line: &[u8]) -> bool {
@@ -575,38 +673,29 @@ fn is_http_request_line(line: &[u8]) -> bool {
     else {
         return false;
     };
-    if target.is_empty() {
+    // Methods are case-sensitive tokens; every registered (and any custom
+    // WebDAV-style) method is upper-case letters, optionally with '-' / '_'.
+    if target.is_empty()
+        || method.is_empty()
+        || !method
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || *b == b'-' || *b == b'_')
+    {
         return false;
     }
     if method == b"PRI" {
         return target == b"*" && version == b"HTTP/2.0";
     }
-    const METHODS: &[&[u8]] = &[
-        b"CONNECT",
-        b"COPY",
-        b"DELETE",
-        b"GET",
-        b"HEAD",
-        b"LOCK",
-        b"MKCOL",
-        b"MOVE",
-        b"OPTIONS",
-        b"PATCH",
-        b"POST",
-        b"PROPFIND",
-        b"PROPPATCH",
-        b"PUT",
-        b"TRACE",
-        b"UNLOCK",
-    ];
-    METHODS.contains(&method) && (version == b"HTTP/1.0" || version == b"HTTP/1.1")
+    // HTTP/1.x with any minor digit (HTTP/1.0, HTTP/1.1, HTTP/1.2 …).
+    version.len() == 8 && version.starts_with(b"HTTP/1.") && version[7].is_ascii_digit()
 }
 
 fn is_tls_client_hello_header(header: &[u8; 6]) -> bool {
     let record_len = u16::from_be_bytes([header[3], header[4]]);
     header[0] == 0x16
+        // Any 0x03xx legacy_record_version: TLS 1.3 clients may send 0x0301
+        // and servers must not rely on the minor version (RFC 8446 5.1).
         && header[1] == 0x03
-        && header[2] <= 0x04
         // A handshake message may be fragmented across TLS records, so a
         // one-byte record containing only the ClientHello type is valid. The
         // first ClientHello is plaintext and must stay within TLSPlaintext's
@@ -650,6 +739,106 @@ mod tests {
     }
 
     #[test]
+    fn http_line_framing_tolerates_leading_empty_lines_and_bare_lf() {
+        assert_eq!(
+            first_http_line(b"\r\n\nGET / HTTP/1.1\nHost: x\n"),
+            Some(Some(&b"GET / HTTP/1.1"[..]))
+        );
+        assert_eq!(first_http_line(b"GET / HTTP/1.1"), Some(None));
+        assert_eq!(
+            first_http_line(&b"\n".repeat(HTTP_MAX_LEADING_EMPTY_LINES + 1)),
+            None
+        );
+        assert!(is_http_method_initial(b'\r'));
+        assert!(is_http_method_initial(b'R'));
+        assert!(!is_http_method_initial(b'g'));
+    }
+
+    #[test]
+    fn tls_header_classifier_accepts_any_legacy_minor_version() {
+        assert!(is_tls_client_hello_header(&[
+            0x16, 0x03, 0x05, 0x00, 0x04, 0x01
+        ]));
+        assert!(is_tls_client_hello_header(&[
+            0x16, 0x03, 0xff, 0x00, 0x04, 0x01
+        ]));
+        assert!(!is_tls_client_hello_header(&[
+            0x16, 0x02, 0x03, 0x00, 0x04, 0x01
+        ]));
+    }
+
+    /// A client that waits out the first-byte window (server-first banner
+    /// style) is still inspected: its first bytes are classified before any of
+    /// them reaches the target, and the target's banner is relayed meanwhile.
+    #[tokio::test]
+    async fn delayed_http_client_is_still_blocked() {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let (got_tx, got_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            let (mut s, _) = target.accept().await.unwrap();
+            s.write_all(b"220 banner\r\n").await.unwrap();
+            let mut buf = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(1), s.read_to_end(&mut buf)).await;
+            let _ = got_tx.send(buf);
+        });
+        let listener = bind_tcp_listener(IpAddr::V4(Ipv4Addr::LOCALHOST), 0).unwrap();
+        let listen_addr = listener.local_addr().unwrap();
+        let counter = Arc::new(TrafficCounter::new());
+        let connections = Arc::new(ConnectionTracker::new());
+        let runtime = crate::forwarder::gate::RuleRuntime::new();
+        tokio::spawn(serve_tcp_listener(
+            listener,
+            vec![target_addr.to_string()],
+            Arc::new(TargetSelector::new(LoadBalanceStrategy::First, 1)),
+            RateLimit::Unlimited,
+            counter.clone(),
+            connections.clone(),
+            45,
+            None,
+            runtime.gate(None),
+            true,
+            false,
+            ProtocolBlockPolicy::from_protocols(&[BlockedProtocol::Http]),
+            None,
+        ));
+        let _runtime = runtime;
+
+        let mut client = TcpStream::connect(listen_addr).await.unwrap();
+        let mut banner = [0u8; 12];
+        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut banner))
+            .await
+            .expect("banner was not relayed during deferred inspection")
+            .unwrap();
+        assert_eq!(&banner, b"220 banner\r\n");
+        tokio::time::sleep(PROTOCOL_FIRST_BYTE_TIMEOUT * 2).await;
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n")
+            .await
+            .unwrap();
+        let mut byte = [0u8; 1];
+        let closed = tokio::time::timeout(Duration::from_secs(1), client.read(&mut byte))
+            .await
+            .expect("blocked delayed HTTP client was not closed");
+        assert!(matches!(closed, Ok(0) | Err(_)));
+        assert_eq!(
+            connections
+                .blocked_protocol_connections()
+                .get("http")
+                .copied(),
+            Some(1)
+        );
+        let forwarded = tokio::time::timeout(Duration::from_secs(2), got_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            forwarded.is_empty(),
+            "blocked bytes must never reach the target"
+        );
+    }
+
+    #[test]
     fn http_request_line_classifier_accepts_http1_and_h2_preface() {
         for line in [
             &b"GET / HTTP/1.1"[..],
@@ -657,6 +846,9 @@ mod tests {
             &b"CONNECT example.com:443 HTTP/1.1"[..],
             &b"PROPFIND /dav HTTP/1.1"[..],
             &b"PRI * HTTP/2.0"[..],
+            // Any upper-case method token, not just a fixed list.
+            &b"REPORT /cal HTTP/1.1"[..],
+            &b"BREW /pot HTTP/1.1"[..],
         ] {
             assert!(is_http_request_line(line), "expected HTTP: {line:?}");
         }

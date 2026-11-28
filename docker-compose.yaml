@@ -55,6 +55,18 @@ services:
       # set GEOIP_ENABLED=false in .env. See docs/DEPLOYMENT.md (privacy note).
       - GEOIP_ENABLED=${GEOIP_ENABLED:-true}
       - GEOIP_CACHE_TTL=${GEOIP_CACHE_TTL:-604800}
+      # OPTIONAL — ipinfo.io Lite token for the primary GeoIP provider. Unset =
+      # keyless fallback only (no token is compiled into the binary).
+      - RELAYPANEL_IPINFO_TOKEN=${RELAYPANEL_IPINFO_TOKEN:-}
+      # Forwarded client-IP headers are honored ONLY from a trusted proxy:
+      # loopback / private peers (same-host Caddy or Nginx, Compose network)
+      # plus any IP/CIDR listed here (comma-separated).
+      - RELAYPANEL_TRUSTED_PROXIES=${RELAYPANEL_TRUSTED_PROXIES:-}
+      # Header carrying the original client IP from that proxy:
+      # x-forwarded-for (default, right-most untrusted hop), x-real-ip,
+      # cf-connecting-ip (only if the origin is reachable solely via
+      # Cloudflare), or none.
+      - RELAYPANEL_REAL_IP_HEADER=${RELAYPANEL_REAL_IP_HEADER:-}
     volumes:
       - panel_data:/app/data
     restart: unless-stopped

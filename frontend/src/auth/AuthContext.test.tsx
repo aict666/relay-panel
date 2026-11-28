@@ -20,8 +20,9 @@ import { fireEvent, render, waitFor } from '@testing-library/react';
 // top-level const bindings directly. vi.hoisted runs the factory at the same
 // hoisted phase and hands back stable references both the mock factory and the
 // test body can use.
-const { mockGet, unauthorizedHandlerRef, pwChangeHandlerRef } = vi.hoisted(() => ({
+const { mockGet, mockRevoke, unauthorizedHandlerRef, pwChangeHandlerRef } = vi.hoisted(() => ({
   mockGet: vi.fn(),
+  mockRevoke: vi.fn(),
   unauthorizedHandlerRef: { current: null as (() => void) | null },
   pwChangeHandlerRef: { current: null as (() => void) | null },
 }));
@@ -34,6 +35,8 @@ vi.mock('../api/client', () => ({
   setPasswordChangeRequiredHandler: (h: (() => void) | null) => {
     pwChangeHandlerRef.current = h;
   },
+  setActiveToken: vi.fn(),
+  revokeSessionOnServer: mockRevoke,
   ApiEnvelope: {} as never,
 }));
 
@@ -43,7 +46,7 @@ import type { UserSelf } from '../api/types';
 
 // A consumer that surfaces the live auth state so tests can assert on it.
 function StateProbe() {
-  const { token, isAdmin, user, authReady, mustChangePassword, login } = useAuth();
+  const { token, isAdmin, user, authReady, mustChangePassword, login, logout } = useAuth();
   return (
     <div>
       <span data-testid="token">{token ?? 'null'}</span>
@@ -52,6 +55,7 @@ function StateProbe() {
       <span data-testid="username">{user?.username ?? 'null'}</span>
       <span data-testid="mustChange">{String(mustChangePassword)}</span>
       <button onClick={() => { void login('new-session-token').catch(() => undefined); }}>login-test</button>
+      <button onClick={() => logout()}>logout-test</button>
     </div>
   );
 }
@@ -85,6 +89,7 @@ describe('AuthProvider', () => {
   beforeEach(() => {
     localStorage.clear();
     mockGet.mockReset();
+    mockRevoke.mockReset();
     unauthorizedHandlerRef.current = null;
     pwChangeHandlerRef.current = null;
   });
@@ -212,6 +217,67 @@ describe('AuthProvider', () => {
     // The token stays — must_change does NOT log out, the guard redirects to
     // the force-password-change page instead.
     expect(getByTestId('token').textContent).toBe('jwt-abc');
+  });
+
+  it('explicit logout revokes the session on the server', async () => {
+    localStorage.setItem('token', 'jwt-abc');
+    mockGet.mockResolvedValueOnce({ code: 0, message: 'ok', data: nonAdminMe });
+    const { getByTestId, getByText } = renderWithProvider();
+    await waitFor(() => {
+      expect(getByTestId('authReady').textContent).toBe('true');
+    });
+    fireEvent.click(getByText('logout-test'));
+    await waitFor(() => {
+      expect(getByTestId('token').textContent).toBe('null');
+    });
+    expect(mockRevoke).toHaveBeenCalledWith('jwt-abc');
+    expect(localStorage.getItem('token')).toBeNull();
+  });
+
+  it('a 401 does not call the server revoke endpoint', async () => {
+    localStorage.setItem('token', 'jwt-abc');
+    mockGet.mockResolvedValueOnce({ code: 0, message: 'ok', data: nonAdminMe });
+    const { getByTestId } = renderWithProvider();
+    await waitFor(() => {
+      expect(getByTestId('authReady').textContent).toBe('true');
+    });
+    unauthorizedHandlerRef.current!();
+    await waitFor(() => {
+      expect(getByTestId('token').textContent).toBe('null');
+    });
+    expect(mockRevoke).not.toHaveBeenCalled();
+  });
+
+  it('drops a stale principal when another tab logs out', async () => {
+    localStorage.setItem('token', 'jwt-admin');
+    mockGet.mockResolvedValueOnce({ code: 0, message: 'ok', data: adminMe });
+    const { getByTestId } = renderWithProvider();
+    await waitFor(() => {
+      expect(getByTestId('isAdmin').textContent).toBe('true');
+    });
+    localStorage.removeItem('token');
+    window.dispatchEvent(new StorageEvent('storage', { key: 'token', storageArea: localStorage }));
+    await waitFor(() => {
+      expect(getByTestId('token').textContent).toBe('null');
+      expect(getByTestId('isAdmin').textContent).toBe('false');
+    });
+  });
+
+  it('resyncs to the new account when another tab signs in', async () => {
+    localStorage.setItem('token', 'jwt-admin');
+    mockGet.mockResolvedValueOnce({ code: 0, message: 'ok', data: adminMe });
+    const { getByTestId } = renderWithProvider();
+    await waitFor(() => {
+      expect(getByTestId('isAdmin').textContent).toBe('true');
+    });
+    mockGet.mockResolvedValueOnce({ code: 0, message: 'ok', data: nonAdminMe });
+    localStorage.setItem('token', 'jwt-bob');
+    window.dispatchEvent(new StorageEvent('storage', { key: 'token', storageArea: localStorage }));
+    await waitFor(() => {
+      expect(getByTestId('token').textContent).toBe('jwt-bob');
+      expect(getByTestId('username').textContent).toBe('bob');
+      expect(getByTestId('isAdmin').textContent).toBe('false');
+    });
   });
 
   it('the PASSWORD_CHANGE_REQUIRED axios handler sets mustChangePassword (no logout)', async () => {

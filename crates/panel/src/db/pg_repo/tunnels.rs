@@ -1,7 +1,7 @@
 use super::{tunnel_advisory_lock_key, PgRepository};
 use crate::db::error::DbError;
 use crate::db::repo::{
-    TunnelDeleteOutcome, TunnelRepository, ENTRY_DRAIN_LEASE_TTL_SECS,
+    TunnelDeleteOutcome, TunnelRepository, ENTRY_DRAIN_LEASE_TTL_SECS, MAX_ENTRY_DRAIN_LEASE_SECS,
     ROUTE_TRANSITION_LEASE_TTL_SECS, ROUTE_TRANSITION_STAGE_SECS,
 };
 use async_trait::async_trait;
@@ -446,7 +446,7 @@ impl TunnelRepository for PgRepository {
                              (u.all_device_groups=TRUE OR EXISTS(SELECT 1 FROM user_device_groups udg \
                                WHERE udg.user_id=u.id AND udg.device_group_id=$2)))) \
                          ON CONFLICT(rule_id,tunnel_id,device_group_id) DO UPDATE \
-                           SET expires_at=excluded.expires_at",
+                           SET expires_at=excluded.expires_at,created_at=excluded.created_at",
                         )
                         .bind(id)
                         .bind(old_entry)
@@ -819,14 +819,27 @@ impl TunnelRepository for PgRepository {
         if rule_ids.is_empty() {
             return Ok(0);
         }
+        // created_at is a UTC 'YYYY-MM-DD HH24:MI:SS' string; convert it
+        // explicitly as UTC so the cap does not depend on the session TZ.
+        const MINTED_AT: &str =
+            "EXTRACT(EPOCH FROM (forward_rule_retired_entries.created_at::timestamp AT TIME ZONE 'UTC'))::BIGINT";
         let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-            "UPDATE forward_rule_retired_entries SET expires_at=EXTRACT(EPOCH FROM now())::BIGINT+",
+            "UPDATE forward_rule_retired_entries SET expires_at=LEAST(EXTRACT(EPOCH FROM now())::BIGINT+",
         );
         query
             .push_bind(ENTRY_DRAIN_LEASE_TTL_SECS)
-            .push(" WHERE device_group_id=")
+            .push(",")
+            .push(MINTED_AT)
+            .push("+")
+            .push_bind(MAX_ENTRY_DRAIN_LEASE_SECS)
+            .push(") WHERE device_group_id=")
             .push_bind(group_id)
             .push(" AND expires_at>=EXTRACT(EPOCH FROM now())::BIGINT")
+            .push(" AND ")
+            .push(MINTED_AT)
+            .push("+")
+            .push_bind(MAX_ENTRY_DRAIN_LEASE_SECS)
+            .push(">EXTRACT(EPOCH FROM now())::BIGINT")
             .push(" AND rule_id IN (");
         let mut separated = query.separated(",");
         for rule_id in rule_ids {

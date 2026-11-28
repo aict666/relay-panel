@@ -1004,6 +1004,22 @@ impl PlanRepository for PgRepository {
             let _ = tx.rollback().await;
             return Err(BuyPlanError::UserPlanChanged);
         }
+        // A zero-price plan bought through the self-service shop
+        // (require_visible) is a one-time grant per user. The user row is
+        // locked FOR UPDATE above, which serializes concurrent purchases.
+        if require_visible && price_cents == 0 {
+            let claimed: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM orders WHERE user_id = $1 AND plan_id = $2",
+            )
+            .bind(user_id)
+            .bind(plan_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if claimed > 0 {
+                let _ = tx.rollback().await;
+                return Err(BuyPlanError::FreePlanAlreadyClaimed);
+            }
+        }
 
         let balance_cents =
             relay_shared::money::balance_to_cents(&balance_str).ok_or_else(|| {

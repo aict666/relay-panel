@@ -20,6 +20,10 @@
 # and shipped empty through v0.1.7; restored verbatim from f184fb8 in v0.1.8.
 #
 set -euo pipefail
+# Unpredictable, private (0600) stderr capture for git — a fixed /tmp path
+# could be pre-created as a symlink by another local user (root clobber).
+GIT_ERR_LOG="$(mktemp "${TMPDIR:-/tmp}/relaypanel-git-err.XXXXXX")"
+trap 'rm -f "$GIT_ERR_LOG"' EXIT
 
 INSTALL_DIR="/opt/relay-panel"
 REPO_URL="https://github.com/aict666/relay-panel.git"
@@ -123,13 +127,13 @@ if [ -d "$INSTALL_DIR" ]; then
         # --ff-only: never create a merge commit during an automated update.
         # Capture stderr so a failure (e.g. diverged history) prints the real
         # git message instead of a generic "update failed".
-        if ! git pull --ff-only $GIT_QUIET 2>/tmp/relaypanel-git-err; then
+        if ! git pull --ff-only $GIT_QUIET 2>"$GIT_ERR_LOG"; then
             echo -e "${RED}[FAIL]${NC} Repository update failed. git output:" >&2
-            cat /tmp/relaypanel-git-err >&2
-            rm -f /tmp/relaypanel-git-err
+            cat "$GIT_ERR_LOG" >&2
+            rm -f "$GIT_ERR_LOG"
             fail "git pull failed. If your local branch diverged, reset with: git -C $INSTALL_DIR reset --hard origin/main"
         fi
-        rm -f /tmp/relaypanel-git-err
+        rm -f "$GIT_ERR_LOG"
         after=$(git rev-parse --short HEAD 2>/dev/null || echo '?')
         if [ "$before" = "$after" ]; then
             info "Repository already up to date. ($after)"
@@ -142,13 +146,13 @@ Back it up or remove it, then re-run this script. Refusing to overwrite."
     fi
 else
     info "Cloning ${REPO_URL} into ${INSTALL_DIR} ..."
-    if ! git clone --depth 1 $GIT_QUIET "$REPO_URL" "$INSTALL_DIR" 2>/tmp/relaypanel-git-err; then
+    if ! git clone --depth 1 $GIT_QUIET "$REPO_URL" "$INSTALL_DIR" 2>"$GIT_ERR_LOG"; then
         echo -e "${RED}[FAIL]${NC} Clone failed. git output:" >&2
-        cat /tmp/relaypanel-git-err >&2
-        rm -f /tmp/relaypanel-git-err
+        cat "$GIT_ERR_LOG" >&2
+        rm -f "$GIT_ERR_LOG"
         fail "git clone failed. Check your network and that the repo URL is reachable."
     fi
-    rm -f /tmp/relaypanel-git-err
+    rm -f "$GIT_ERR_LOG"
     cd "$INSTALL_DIR"
     info "Cloned at $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 fi

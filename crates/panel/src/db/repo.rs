@@ -292,6 +292,9 @@ pub trait UserRepository: Send + Sync {
     /// a change on first use). The write also checks that the target is not a
     /// different administrator, closing a promotion race after bcrypt work.
     /// Returns rows affected (0 = missing or protected target).
+    /// Server-side logout: bump token_version so every JWT issued to this
+    /// user so far stops authenticating. Returns rows affected.
+    async fn revoke_sessions(&self, id: i64) -> Result<u64, DbError>;
     async fn admin_reset_password(
         &self,
         actor_id: i64,
@@ -969,6 +972,11 @@ pub trait TunnelProfileRepository: Send + Sync {
 /// long enough for several default poll cycles and bounds authority after the
 /// final stream closes or the old node disappears.
 pub const ENTRY_DRAIN_LEASE_TTL_SECS: i64 = 5 * 60;
+/// Absolute ceiling for one retired-entry drain lease, measured from when it
+/// was minted. Renewals extend it in TTL steps only up to this bound, so a
+/// retired (possibly compromised) node cannot keep cross-group accounting
+/// authority alive forever by reporting a stream that never closes.
+pub const MAX_ENTRY_DRAIN_LEASE_SECS: i64 = 60 * 60;
 /// Active route changes keep the previous downstream listeners/routes valid
 /// long enough for independently polling nodes to converge. This is not an
 /// accounting or authorization lease and is deliberately much shorter than an
@@ -1768,6 +1776,8 @@ pub trait RedeemRepository: Send + Sync {
 #[derive(Debug)]
 pub enum BuyPlanError {
     PrepaidCyclesPresent,
+    /// A zero-price plan may be claimed through the shop only once per user.
+    FreePlanAlreadyClaimed,
     IdempotencyConflict,
     AutoRenewUnavailable,
     /// User balance < plan price. Caller → 400.

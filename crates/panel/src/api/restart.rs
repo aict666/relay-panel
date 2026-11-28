@@ -230,6 +230,27 @@ pub async fn restart_rule(
         });
     }
 
+    if !user.admin {
+        match crate::service::rules::rule_is_live_for_owner(state.db.as_ref(), &rule).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return Json(ApiResponse {
+                    code: 403,
+                    message: "规则未生效（未授权或账户受限），无法重启".into(),
+                    data: None,
+                })
+            }
+            Err(e) => {
+                tracing::error!("restart_rule {}: eligibility check failed: {}", rule_id, e);
+                return Json(ApiResponse {
+                    code: 500,
+                    message: "database error".into(),
+                    data: None,
+                });
+            }
+        }
+    }
+
     let request_id = uuid_like_id();
     let nodes = match dispatch_restart(&state, rule_id, rule.device_group_in, &request_id).await {
         Ok(n) => n,

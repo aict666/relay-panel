@@ -279,6 +279,14 @@ impl UserRepository for SqliteRepository {
         Ok(result.rows_affected())
     }
 
+    async fn revoke_sessions(&self, id: i64) -> Result<u64, DbError> {
+        let result = sqlx::query("UPDATE users SET token_version = token_version + 1 WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected())
+    }
+
     async fn admin_reset_password(
         &self,
         actor_id: i64,

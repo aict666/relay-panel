@@ -367,6 +367,57 @@ pub async fn redeem_concurrency_and_expiry_contract(db: &dyn Repository) {
     assert_eq!(user(db, uid).await.balance, "120");
 }
 
+/// A visible zero-price plan can be claimed through the shop once per user;
+/// an administrator assignment (require_visible = false) is not limited.
+pub async fn free_plan_single_claim_contract(db: &dyn Repository) {
+    let (uid, _, _, _) = fixture(db).await;
+    let free = db
+        .insert_plan(
+            "free-trial",
+            3,
+            1000,
+            "0",
+            "time",
+            7,
+            false,
+            false,
+            "",
+            true,
+        )
+        .await
+        .unwrap();
+    let buy = |require_visible: bool| {
+        db.buy_plan_guarded(
+            uid,
+            free,
+            "free-trial",
+            0,
+            1000,
+            3,
+            7,
+            false,
+            true,
+            &[],
+            &[],
+            "time",
+            false,
+            require_visible,
+            None,
+        )
+    };
+    buy(true).await.unwrap();
+    let after_first = user(db, uid).await;
+    assert!(matches!(
+        buy(true).await,
+        Err(BuyPlanError::FreePlanAlreadyClaimed)
+    ));
+    let after_second = user(db, uid).await;
+    assert_eq!(after_first.traffic_limit, after_second.traffic_limit);
+    assert_eq!(after_first.plan_expire_at, after_second.plan_expire_at);
+    // Administrator assignment is not a self-service claim.
+    buy(false).await.unwrap();
+}
+
 pub async fn auto_renew_identity_and_account_state_contract(db: &dyn Repository) {
     let (uid, _, _, _) = fixture(db).await;
     let a = db

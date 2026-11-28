@@ -114,6 +114,50 @@ async fn all_custom_chain_hops_are_authorized(
     })
 }
 
+/// Keep only route-lease rule ids whose owner is still authorized for the
+/// group being configured and — for an owner-selected custom chain — for every
+/// current hop. Preset-tunnel rules use the administrator topology model and
+/// are already gated by the repository queries.
+async fn retain_authorized_route_leases(
+    db: &dyn Repository,
+    group_id: i64,
+    rule_ids: Vec<i64>,
+    cache: &mut HashMap<i64, Option<HashSet<i64>>>,
+) -> Result<Vec<i64>, DbError> {
+    let mut kept = Vec::with_capacity(rule_ids.len());
+    for rule_id in rule_ids {
+        let Some(rule) = db.find_rule_by_id(rule_id, &ResourceScope::All).await? else {
+            continue;
+        };
+        if rule.paused {
+            continue;
+        }
+        if rule.tunnel_id.is_some() {
+            kept.push(rule_id);
+            continue;
+        }
+        let mut hops = db.list_rule_hops(rule.id).await?;
+        // The configured group itself may belong only to the OLD route.
+        if !hops.iter().any(|h| h.device_group_id == group_id) {
+            hops.push(relay_shared::models::ForwardRuleHop {
+                id: 0,
+                rule_id: rule.id,
+                position: i32::MAX,
+                device_group_id: group_id,
+                listen_port: 1,
+                tunnel_port: None,
+                created_at: String::new(),
+                group_name: None,
+                connect_host: None,
+            });
+        }
+        if all_custom_chain_hops_are_authorized(db, rule.uid, &hops, cache).await? {
+            kept.push(rule_id);
+        }
+    }
+    Ok(kept)
+}
+
 /// Render a dial address without producing ambiguous raw-IPv6 `host:port`
 /// strings. Device-group connect_host and rule targets are stored separately
 /// from their port, so bracket normalization belongs at this boundary.
@@ -548,11 +592,33 @@ async fn build_node_config_inner(
     tunnels.extend(entry_tunnel_configs);
     let terminate_tunnel_ids = db.list_disabled_bound_tunnel_ids().await?;
     let drain_rule_ids = db.list_draining_tunnel_rule_ids_for_group(group.id).await?;
-    let route_transition_rule_ids = db
-        .list_route_transition_rule_ids_for_group(group.id)
-        .await?;
-    let route_staging_rule_ids = db.list_route_staging_rule_ids_for_group(group.id).await?;
-    let route_drain_rule_ids = db.list_route_drain_rule_ids_for_group(group.id).await?;
+    // Route-edit leases keep old listeners/streams alive while nodes converge.
+    // They must never outlive the owner's authorization: a custom chain whose
+    // owner lost ANY hop group (including this one) gets no lease here, so the
+    // revoked group's node drops its listeners and cancels established streams.
+    let mut lease_authz_cache: HashMap<i64, Option<HashSet<i64>>> = HashMap::new();
+    let route_transition_rule_ids = retain_authorized_route_leases(
+        db,
+        group.id,
+        db.list_route_transition_rule_ids_for_group(group.id)
+            .await?,
+        &mut lease_authz_cache,
+    )
+    .await?;
+    let route_staging_rule_ids = retain_authorized_route_leases(
+        db,
+        group.id,
+        db.list_route_staging_rule_ids_for_group(group.id).await?,
+        &mut lease_authz_cache,
+    )
+    .await?;
+    let route_drain_rule_ids = retain_authorized_route_leases(
+        db,
+        group.id,
+        db.list_route_drain_rule_ids_for_group(group.id).await?,
+        &mut lease_authz_cache,
+    )
+    .await?;
     Ok(NodeConfigResponse {
         listeners,
         tunnels,
@@ -808,7 +874,17 @@ async fn apply_uot_role(
             tunnel_listener.uot_token = inbound_token;
             tunnel_listener.uot_next_token = outbound_token;
         }
-        listeners.push(tunnel_listener);
+        if enable_ingress {
+            // Stage 2: the entry sends UDP only through the authenticated UOT
+            // link, so the hop's native UDP socket is no longer needed. Keeping
+            // it would leave an unauthenticated, unmetered and unthrottled UDP
+            // relay open on every non-entry hop.
+            listeners[udp_index] = tunnel_listener;
+        } else {
+            // Stage 1 (mixed-version rollout): keep native UDP for entries
+            // that still forward it, and prepare UOT alongside it.
+            listeners.push(tunnel_listener);
+        }
     }
     Ok(())
 }
@@ -1442,6 +1518,69 @@ mod tests {
         assert!(legacy.credential_revisions.is_empty());
     }
 
+    /// A route-edit lease on a group the owner has since lost must not keep
+    /// that group's old listeners or streams alive.
+    #[tokio::test]
+    async fn route_transition_lease_requires_current_hop_authorization() {
+        let pool = pool().await;
+        add_user(&pool, 2).await;
+        sqlx::query("UPDATE users SET all_device_groups=0 WHERE id=2")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO device_groups (id,name,group_type,token,uid,connect_host) VALUES \
+             (10,'entry','both','entry-token',1,'192.0.2.10'), \
+             (20,'exit','both','exit-token',1,'192.0.2.20'), \
+             (30,'old-relay','both','old-token',1,'192.0.2.30')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO user_device_groups(user_id,device_group_id) VALUES(2,10),(2,20),(2,30)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO forward_rules \
+             (id,name,uid,listen_port,device_group_in,device_group_out,forward_mode,route_mode,target_addr,target_port) \
+             VALUES(100,'chain',2,20000,10,20,'chain','chain','203.0.113.10',443)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO forward_rule_hops(rule_id,position,device_group_id,listen_port) \
+             VALUES(100,0,10,20000),(100,1,20,30000)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // The previous route ran through group 30.
+        sqlx::query(
+            "INSERT INTO forward_rule_route_transitions \
+             (rule_id,device_group_id,listen_port,protocol,activate_at,expires_at) \
+             VALUES(100,30,31000,'tcp',0,unixepoch()+600)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let before = build_node_config(&repo(&pool), 30).await.unwrap();
+        assert_eq!(before.route_transition_rule_ids, vec![100]);
+
+        sqlx::query("DELETE FROM user_device_groups WHERE user_id=2 AND device_group_id=30")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let after = build_node_config(&repo(&pool), 30).await.unwrap();
+        assert!(
+            after.route_transition_rule_ids.is_empty(),
+            "revoked hop group must not keep a route lease"
+        );
+    }
+
     /// Existing rows created before the full-hop authorization fix must stop
     /// being delivered to both entry and downstream nodes immediately.
     #[tokio::test]
@@ -1626,7 +1765,12 @@ mod tests {
             .iter()
             .filter(|listener| listener.rule_id == 101)
             .collect();
-        assert_eq!(chain_listeners.len(), 2);
+        // Stage 2: the native UDP hop listener is replaced by the
+        // authenticated UOT listener (no unauthenticated UDP relay remains).
+        assert_eq!(chain_listeners.len(), 1);
+        assert!(chain_listeners
+            .iter()
+            .all(|listener| listener.protocol != Protocol::Udp));
         let uot = chain_listeners
             .iter()
             .find(|listener| listener.protocol == Protocol::Uot)

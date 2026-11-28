@@ -123,6 +123,7 @@ res=$(run_case fresh-direct env)
 dir=${res%|*}; log=${res#*|}
 assert_file_has "$dir/.env" 'RELAYPANEL_WEB_MODE=direct'
 assert_log_has "$log" 'RELAYPANEL_PANEL_PORT_BINDING=0.0.0.0:18888'
+assert_file_has "$dir/.env" 'RELAYPANEL_PANEL_PORT_BINDING=0.0.0.0:18888'
 pass 'fresh direct mode persists and binds public port'
 
 # Env-selected Caddy must persist mode/domain/public URL and use localhost panel.

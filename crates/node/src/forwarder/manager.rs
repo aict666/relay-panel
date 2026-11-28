@@ -174,6 +174,10 @@ struct ManagedTunnelListener {
 
 struct RetiredTunnelRuntime {
     tunnel_id: i64,
+    /// Rules the stopped listener was serving. Its established streams may
+    /// keep draining only while at least one of them still holds a drain or
+    /// route-transition lease from the panel.
+    rule_ids: Vec<i64>,
     runtime: super::tunnel::TunnelRuntime,
 }
 
@@ -595,6 +599,9 @@ impl ForwarderManager {
         let mut desired_rule_ids: HashSet<i64> =
             config.listeners.iter().map(|l| l.rule_id).collect();
         desired_rule_ids.extend(retained_route_rule_ids.iter().copied());
+        for rule_id in &desired_rule_ids {
+            self.counter.reactivate_rule(*rule_id);
+        }
         let draining_rule_ids: HashSet<i64> = config.drain_rule_ids.iter().copied().collect();
         let runtime_draining_rule_ids: HashSet<i64> = draining_rule_ids
             .union(&route_drain_rule_ids)
@@ -622,7 +629,7 @@ impl ForwarderManager {
             if !desired_rule_ids.contains(&rule_id) {
                 self.rule_limiters.remove(&rule_id);
                 if !runtime_draining_rule_ids.contains(&rule_id) {
-                    self.counter.prune_rule(rule_id).await;
+                    self.counter.retire_rule(rule_id);
                 }
             }
         }
@@ -657,7 +664,7 @@ impl ForwarderManager {
                     .values()
                     .any(|live| live.fingerprint.rule_id == *rule_id)
             {
-                self.counter.prune_rule(*rule_id).await;
+                self.counter.retire_rule(*rule_id);
             }
         }
 
@@ -788,7 +795,7 @@ impl ForwarderManager {
                         .values()
                         .any(|live| live.fingerprint.rule_id == rule_id)
                 {
-                    self.counter.prune_rule(rule_id).await;
+                    self.counter.retire_rule(rule_id);
                 }
                 tracing::info!(
                     "stopped {:?}/{:?} listener on port {} for reconfiguration",
@@ -802,10 +809,16 @@ impl ForwarderManager {
         // Shared preset-tunnel sockets participate in the same port lifecycle.
         // Reconcile them after old public listeners stop and before new public
         // listeners bind, so a port can safely move between roles in one push.
+        let tunnel_drain_authorized: HashSet<i64> = route_transition_rule_ids
+            .iter()
+            .chain(runtime_draining_rule_ids.iter())
+            .copied()
+            .collect();
         self.apply_shared_tunnel_listeners(
             config,
             &current_credential_revisions,
             &route_transition_rule_ids,
+            &tunnel_drain_authorized,
         )
         .await;
 
@@ -1568,11 +1581,20 @@ impl ForwarderManager {
         config: &NodeConfigResponse,
         credential_revisions: &HashMap<i64, i64>,
         route_transition_rule_ids: &HashSet<i64>,
+        drain_authorized_rule_ids: &HashSet<i64>,
     ) {
         self.retired_tunnel_runtimes
             .retain(|retired| !retired.runtime.is_idle());
         for retired in &self.retired_tunnel_runtimes {
-            if config.terminate_tunnel_ids.contains(&retired.tunnel_id) {
+            // A stopped shared listener's streams drain only under an explicit
+            // lease. Unsharing the tunnel or revoking its last rule removes
+            // every lease, which must cut the established streams instead of
+            // letting them run on intermediate / exit nodes indefinitely.
+            let still_authorized = retired
+                .rule_ids
+                .iter()
+                .any(|rule_id| drain_authorized_rule_ids.contains(rule_id));
+            if config.terminate_tunnel_ids.contains(&retired.tunnel_id) || !still_authorized {
                 retired.runtime.cancel_all();
             }
         }
@@ -1646,6 +1668,14 @@ impl ForwarderManager {
                         .iter()
                         .any(|route| route_transition_rule_ids.contains(&route.rule_id));
                 if !keep_for_transition {
+                    let drain_authorized = managed
+                        .config
+                        .routes
+                        .iter()
+                        .any(|route| drain_authorized_rule_ids.contains(&route.rule_id));
+                    if !drain_authorized {
+                        managed.runtime.cancel_all();
+                    }
                     stop.push(*key);
                 }
             }
@@ -1663,6 +1693,7 @@ impl ForwarderManager {
                 if !runtime.is_idle() {
                     self.retired_tunnel_runtimes.push(RetiredTunnelRuntime {
                         tunnel_id: previous.tunnel_id,
+                        rule_ids: previous.routes.iter().map(|route| route.rule_id).collect(),
                         runtime,
                     });
                 }
@@ -3126,7 +3157,7 @@ mod tests {
         drop(guard);
         mgr.apply_config(&moved).await;
         assert!(mgr.retired_rule_runtimes.is_empty());
-        assert!(!mgr.counter.has_rule(1).await);
+        assert!(mgr.counter.is_retired(1));
     }
 
     #[tokio::test]
@@ -4495,11 +4526,13 @@ mod tests {
         })
         .await;
 
-        // Counter must be pruned.
+        // The unreported bytes are retained (still billable, e.g. a paused
+        // rule) but the rule is retired so a panel rejection drops it alone.
         assert!(
-            !counter.has_rule(1).await,
-            "orphan rule_id must be pruned after rule deletion"
+            counter.has_rule(1).await,
+            "unreported bytes must not be erased on stop"
         );
+        assert!(counter.is_retired(1), "stopped rule must be retired");
     }
 
     /// When a tcp_udp rule is changed to tcp-only (one listener removed), the
@@ -4651,8 +4684,8 @@ mod tests {
         .await;
 
         assert!(
-            !counter.has_rule(1).await,
-            "dead listener for a removed rule must prune its counter entry"
+            counter.is_retired(1),
+            "dead listener for a removed rule must retire its counter entry"
         );
     }
 
@@ -4983,6 +5016,7 @@ mod tests {
                 },
                 &HashMap::new(),
                 &HashSet::new(),
+                &HashSet::new(),
             )
             .await;
         let retained = manager
@@ -5147,7 +5181,8 @@ mod tests {
                 drain_rule_ids: vec![],
                 route_transition_rule_ids: vec![],
                 route_staging_rule_ids: vec![],
-                route_drain_rule_ids: vec![],
+                // An authorized topology edit keeps a drain lease.
+                route_drain_rule_ids: vec![1301],
                 public_entry_blocked_protocols: vec![],
             })
             .await;
@@ -5157,7 +5192,7 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(100), client.read(&mut byte))
                 .await
                 .is_err(),
-            "ordinary path removal must let established TCP drain"
+            "a leased path removal must let established TCP drain"
         );
 
         manager.revoke_tunnel_credentials(999);
@@ -5171,6 +5206,98 @@ mod tests {
         let closed = tokio::time::timeout(Duration::from_secs(2), client.read(&mut byte))
             .await
             .expect("credential revocation did not reach retired tunnel runtime");
+        assert!(closed.is_err() || closed.unwrap() == 0);
+        let _ = client.shutdown().await;
+        let _ = release_tx.send(());
+        target_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unleased_shared_tunnel_removal_cuts_established_streams() {
+        use relay_shared::protocol::{TunnelClientConfig, TunnelRouteConfig};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_address = target.local_addr().unwrap().to_string();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let target_task = tokio::spawn(async move {
+            let (_stream, _) = target.accept().await.unwrap();
+            let _ = accepted_tx.send(());
+            let _ = release_rx.await;
+        });
+        let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = reservation.local_addr().unwrap().port();
+        drop(reservation);
+        let config = NodeConfigResponse {
+            listeners: vec![],
+            credential_revisions: vec![],
+            terminate_tunnel_ids: vec![],
+            drain_rule_ids: vec![],
+            route_transition_rule_ids: vec![],
+            route_staging_rule_ids: vec![],
+            route_drain_rule_ids: vec![],
+            public_entry_blocked_protocols: vec![],
+            tunnels: vec![TunnelListenerConfig {
+                tunnel_id: 905,
+                port,
+                hop_position: 1,
+                auth_token: "retired-token".into(),
+                link_scope: "905:0:1:2".into(),
+                next: None,
+                routes: vec![TunnelRouteConfig {
+                    rule_id: 1302,
+                    protocol: "tcp".into(),
+                    targets: vec![target_address],
+                    target_weights: vec![1],
+                    load_balance_strategy: LoadBalanceStrategy::First,
+                }],
+                handshake_timeout_ms: 1_000,
+                max_unauthenticated: 16,
+                clients: vec![],
+            }],
+        };
+        let mut manager = fresh_mgr();
+        manager.listen_ipv6 = String::new();
+        manager.apply_config(&config).await;
+
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        crate::forwarder::tunnel::write_header(
+            &mut client,
+            &TunnelClientConfig {
+                tunnel_id: 905,
+                rule_id: 1302,
+                hop_position: 0,
+                address: format!("127.0.0.1:{port}"),
+                auth_token: "retired-token".into(),
+                link_scope: "905:0:1:2".into(),
+            },
+            crate::forwarder::tunnel::TunnelMode::Tcp,
+        )
+        .await
+        .unwrap();
+        accepted_rx.await.unwrap();
+
+        manager
+            .apply_config(&NodeConfigResponse {
+                listeners: vec![],
+                tunnels: vec![],
+                credential_revisions: vec![],
+                terminate_tunnel_ids: vec![],
+                drain_rule_ids: vec![],
+                route_transition_rule_ids: vec![],
+                route_staging_rule_ids: vec![],
+                route_drain_rule_ids: vec![],
+                public_entry_blocked_protocols: vec![],
+            })
+            .await;
+        // Unshare / last-rule revocation: no lease, so the stream is cut.
+        let mut byte = [0u8; 1];
+        let closed = tokio::time::timeout(Duration::from_secs(2), client.read(&mut byte))
+            .await
+            .expect("revoked shared tunnel stream kept running");
         assert!(closed.is_err() || closed.unwrap() == 0);
         let _ = client.shutdown().await;
         let _ = release_tx.send(());

@@ -18,12 +18,18 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Least privilege: these jobs run PR-controlled code and never write.
+permissions:
+  contents: read
+
 jobs:
   smoke:
     name: Docker Compose smoke
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Generate secrets (.env)
         run: |

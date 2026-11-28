@@ -4,65 +4,72 @@ use crate::service::password::{
     PasswordWorkError,
 };
 use crate::service::users::validate_username;
-use axum::{extract::State, Json};
+use axum::{
+    extract::{ConnectInfo, State},
+    http::HeaderMap,
+    Json,
+};
 use jsonwebtoken::{encode, EncodingKey, Header};
 use once_cell::sync::Lazy;
 use relay_shared::models::User;
 use relay_shared::protocol::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// In-memory login rate-limit state. Per-username counters protect accounts;
-/// the separate global counter bounds work from fabricated usernames. State
-/// resets on process restart, which is acceptable for this single-process
+/// In-memory login rate-limit state. Counters are partitioned by the
+/// resolved client IP (see [`crate::api::client_ip`]):
+///
+/// * `(client_ip, username)` bounds password guessing against one account
+///   from one source, without letting an unrelated source lock that account;
+/// * `client_ip` alone bounds one source spraying many usernames.
+///
+/// There is deliberately no process-wide counter: a single global budget let
+/// any unauthenticated client lock every user out of the panel. State resets
+/// on process restart, which is acceptable for this single-process
 /// deployment model.
 struct LoginAttempt {
     count: u32,
     window_start: Instant,
 }
 
-static LOGIN_LIMITER: Lazy<Mutex<HashMap<String, LoginAttempt>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+type LimiterMap = Lazy<Mutex<HashMap<String, LoginAttempt>>>;
 
-static GLOBAL_LOGIN_LIMITER: Lazy<Mutex<LoginAttempt>> = Lazy::new(|| {
-    Mutex::new(LoginAttempt {
-        count: 0,
-        window_start: Instant::now(),
-    })
-});
+static LOGIN_LIMITER: LimiterMap = Lazy::new(|| Mutex::new(HashMap::new()));
+static LOGIN_IP_LIMITER: LimiterMap = Lazy::new(|| Mutex::new(HashMap::new()));
+static REGISTRATION_IP_LIMITER: LimiterMap = Lazy::new(|| Mutex::new(HashMap::new()));
 
 const MAX_LOGIN_ATTEMPTS: u32 = 5;
-const MAX_GLOBAL_LOGIN_ATTEMPTS: u32 = 120;
-const MAX_GLOBAL_REGISTRATION_ATTEMPTS: u32 = 120;
+const MAX_LOGIN_ATTEMPTS_PER_IP: u32 = 30;
+const MAX_REGISTRATIONS_PER_IP: u32 = 10;
 const LOGIN_WINDOW: Duration = Duration::from_secs(60);
 const LOGIN_LIMITER_CAP: usize = 10_000;
 
-/// Returns true if the login attempt should be blocked (too many attempts).
-/// Resets the window if it has elapsed. Before reaching capacity, expired
-/// entries are pruned; if the map is still full, new keys are rejected.
-fn check_username_rate_limit(username: &str) -> bool {
+/// Returns true if the attempt keyed by `key` should be blocked. Resets the
+/// window if it has elapsed. Before reaching capacity, expired entries are
+/// pruned; if the map is still full, new keys are rejected.
+fn check_keyed_rate_limit(map: &LimiterMap, key: &str, max: u32) -> bool {
     let now = Instant::now();
-    let mut map = LOGIN_LIMITER.lock().unwrap();
-    match map.get_mut(username) {
+    let mut map = map.lock().unwrap();
+    match map.get_mut(key) {
         Some(entry) if now.duration_since(entry.window_start) < LOGIN_WINDOW => {
             entry.count += 1;
-            entry.count > MAX_LOGIN_ATTEMPTS
+            entry.count > max
         }
         _ => {
             // Prune before inserting and enforce a real hard cap. Merely
             // retaining unexpired entries after insertion does not cap a burst
-            // of distinct usernames inside the active window.
+            // of distinct keys inside the active window.
             if map.len() >= LOGIN_LIMITER_CAP {
                 map.retain(|_, v| now.duration_since(v.window_start) < LOGIN_WINDOW);
                 if map.len() >= LOGIN_LIMITER_CAP {
                     return true;
                 }
             }
-            // New window (first attempt, or window expired)
             map.insert(
-                username.to_string(),
+                key.to_string(),
                 LoginAttempt {
                     count: 1,
                     window_start: now,
@@ -73,23 +80,38 @@ fn check_username_rate_limit(username: &str) -> bool {
     }
 }
 
-/// A process-wide budget prevents an attacker from bypassing the per-account
-/// limiter with an unlimited stream of fabricated usernames.
-fn check_global_rate_limit() -> bool {
-    let now = Instant::now();
-    let mut entry = GLOBAL_LOGIN_LIMITER.lock().unwrap();
-    if now.duration_since(entry.window_start) >= LOGIN_WINDOW {
-        entry.count = 1;
-        entry.window_start = now;
-        return false;
-    }
-    entry.count += 1;
-    entry.count > MAX_GLOBAL_LOGIN_ATTEMPTS
+fn account_key(client_ip: IpAddr, username: &str) -> String {
+    format!("{client_ip}|{username}")
 }
 
-/// Clear the rate-limit counter for a username on successful login.
-fn clear_rate_limit(username: &str) {
-    LOGIN_LIMITER.lock().unwrap().remove(username);
+fn check_login_rate_limit(client_ip: IpAddr, username: &str) -> bool {
+    // Evaluate the per-source budget first so a blocked source does not keep
+    // creating per-account entries.
+    check_keyed_rate_limit(
+        &LOGIN_IP_LIMITER,
+        &client_ip.to_string(),
+        MAX_LOGIN_ATTEMPTS_PER_IP,
+    ) || check_keyed_rate_limit(
+        &LOGIN_LIMITER,
+        &account_key(client_ip, username),
+        MAX_LOGIN_ATTEMPTS,
+    )
+}
+
+fn check_registration_rate_limit(client_ip: IpAddr) -> bool {
+    check_keyed_rate_limit(
+        &REGISTRATION_IP_LIMITER,
+        &client_ip.to_string(),
+        MAX_REGISTRATIONS_PER_IP,
+    )
+}
+
+/// Clear the per-account counter for this source on successful login.
+fn clear_rate_limit(client_ip: IpAddr, username: &str) {
+    LOGIN_LIMITER
+        .lock()
+        .unwrap()
+        .remove(&account_key(client_ip, username));
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -107,29 +129,12 @@ struct Claims {
 /// Verifying against this eliminates the timing side-channel that would
 /// otherwise reveal whether a username is registered (~300 ms bcrypt vs ~1 ms
 /// early return).
-static DUMMY_HASH: &str = "$2b$12$AAAAAAAAAAAAAAAAAAAAAOYEUtP4bEYKnMmFJEPW9HTZLX9R5gO4iSq";
-
-static GLOBAL_REGISTRATION_LIMITER: Lazy<Mutex<LoginAttempt>> = Lazy::new(|| {
-    Mutex::new(LoginAttempt {
-        count: 0,
-        window_start: Instant::now(),
-    })
-});
-
-fn check_registration_rate_limit() -> bool {
-    let now = Instant::now();
-    let mut entry = GLOBAL_REGISTRATION_LIMITER.lock().unwrap();
-    if now.duration_since(entry.window_start) >= LOGIN_WINDOW {
-        entry.count = 1;
-        entry.window_start = now;
-        return false;
-    }
-    entry.count += 1;
-    entry.count > MAX_GLOBAL_REGISTRATION_ATTEMPTS
-}
+static DUMMY_HASH: &str = "$2b$12$b2yij0LEgBIlrZgHD6kPMuL3Z.r79R/ESlIjVwRaHayc3zPzo1uzi";
 
 pub async fn login(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> Json<ApiResponse<LoginResponse>> {
     // Reject malformed/unbounded identifiers before they can become limiter
@@ -142,10 +147,10 @@ pub async fn login(
         });
     }
 
-    // Per-account protection plus a process-wide bcrypt budget. A blocked
-    // account does not consume the global budget, so repeatedly attacking one
-    // known username cannot lock every other user out by itself.
-    if check_username_rate_limit(&req.username) || check_global_rate_limit() {
+    // Per-(source, account) and per-source budgets. Neither is shared across
+    // sources, so one client cannot lock other users (or the whole panel) out.
+    let client_ip = crate::api::client_ip::resolve_client_ip(&headers, peer);
+    if check_login_rate_limit(client_ip, &req.username) {
         return Json(ApiResponse {
             code: 429,
             message: "Too many login attempts. Please wait a minute and try again.".into(),
@@ -204,7 +209,7 @@ pub async fn login(
 
     if verified {
         if let Some(user) = user {
-            clear_rate_limit(&req.username);
+            clear_rate_limit(client_ip, &req.username);
             let claims = Claims {
                 sub: user.id,
                 admin: user.admin,
@@ -243,6 +248,8 @@ pub async fn login(
 
 pub async fn register(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<RegisterRequest>,
 ) -> Json<ApiResponse<()>> {
     // v0.4.10 PR3: registration toggle now lives in app_settings (admin-managed),
@@ -311,7 +318,7 @@ pub async fn register(
     // Count only requests that passed all cheap validation.  Invalid input must
     // not be able to consume the legitimate registration budget, while every
     // request that is about to schedule bcrypt is globally bounded.
-    if check_registration_rate_limit() {
+    if check_registration_rate_limit(crate::api::client_ip::resolve_client_ip(&headers, peer)) {
         return Json(ApiResponse {
             code: 429,
             message: "Too many registration attempts. Please wait a minute and try again.".into(),
@@ -395,6 +402,30 @@ pub async fn register(
 ///
 /// A DB error is surfaced as 500 (NOT masqueraded as "disabled"), so a panel
 /// outage doesn't make users think registration is closed.
+/// Server-side logout. Revokes every session of the caller (token_version
+/// bump), so a captured bearer token stops working as soon as the user logs
+/// out instead of staying valid until its 24-hour expiry.
+pub async fn logout(
+    user: crate::api::middleware::AuthUser,
+    State(state): State<AppState>,
+) -> Json<ApiResponse<()>> {
+    match state.db.revoke_sessions(user.user_id).await {
+        Ok(_) => Json(ApiResponse {
+            code: 0,
+            message: "ok".into(),
+            data: None,
+        }),
+        Err(e) => {
+            tracing::error!("logout {}: revoke_sessions failed: {}", user.user_id, e);
+            Json(ApiResponse {
+                code: 500,
+                message: "数据库错误".into(),
+                data: None,
+            })
+        }
+    }
+}
+
 pub async fn registration_status(
     State(state): State<AppState>,
 ) -> Json<ApiResponse<RegistrationStatus>> {
@@ -456,26 +487,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn username_limiter_has_a_real_hard_capacity() {
-        LOGIN_LIMITER.lock().unwrap().clear();
-        for index in 0..LOGIN_LIMITER_CAP {
-            assert!(!check_username_rate_limit(&format!("user_{index}")));
-        }
-        assert!(check_username_rate_limit("one_user_too_many"));
-        assert_eq!(LOGIN_LIMITER.lock().unwrap().len(), LOGIN_LIMITER_CAP);
-        LOGIN_LIMITER.lock().unwrap().clear();
+    fn dummy_hash_is_a_valid_bcrypt_hash() {
+        // A malformed dummy hash makes unknown/banned usernames fail fast
+        // with a 500, which is both a timing and a status-code oracle.
+        assert_eq!(DUMMY_HASH.len(), 60);
+        assert!(matches!(bcrypt::verify("probe", DUMMY_HASH), Ok(false)));
     }
 
     #[test]
-    fn global_limiter_stops_distinct_username_bypass() {
-        {
-            let mut entry = GLOBAL_LOGIN_LIMITER.lock().unwrap();
-            entry.count = 0;
-            entry.window_start = Instant::now();
+    fn limiter_has_a_real_hard_capacity() {
+        static MAP: LimiterMap = Lazy::new(|| Mutex::new(HashMap::new()));
+        for index in 0..LOGIN_LIMITER_CAP {
+            assert!(!check_keyed_rate_limit(&MAP, &format!("k_{index}"), 5));
         }
-        for _ in 0..MAX_GLOBAL_LOGIN_ATTEMPTS {
-            assert!(!check_global_rate_limit());
+        assert!(check_keyed_rate_limit(&MAP, "one_key_too_many", 5));
+        assert_eq!(MAP.lock().unwrap().len(), LOGIN_LIMITER_CAP);
+    }
+
+    #[test]
+    fn one_source_cannot_lock_an_account_for_other_sources() {
+        let attacker: IpAddr = "198.51.100.66".parse().unwrap();
+        let victim: IpAddr = "203.0.113.10".parse().unwrap();
+        for _ in 0..MAX_LOGIN_ATTEMPTS {
+            assert!(!check_login_rate_limit(attacker, "lockout_target"));
         }
-        assert!(check_global_rate_limit());
+        assert!(check_login_rate_limit(attacker, "lockout_target"));
+        // The legitimate user from another source is unaffected.
+        assert!(!check_login_rate_limit(victim, "lockout_target"));
+    }
+
+    #[test]
+    fn per_source_budget_stops_username_spray() {
+        let sprayer: IpAddr = "198.51.100.77".parse().unwrap();
+        for index in 0..MAX_LOGIN_ATTEMPTS_PER_IP {
+            assert!(!check_login_rate_limit(sprayer, &format!("spray_{index}")));
+        }
+        assert!(check_login_rate_limit(sprayer, "spray_next"));
+        assert!(!check_login_rate_limit(
+            "198.51.100.78".parse().unwrap(),
+            "spray_next"
+        ));
     }
 }

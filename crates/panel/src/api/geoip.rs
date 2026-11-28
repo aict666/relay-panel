@@ -26,7 +26,19 @@ use tokio::sync::Mutex;
 // Operators can NO LONGER override these via GEOIP_API_URL. The panel ships
 // with a fixed primary + fallback pair. If both fail, the lookup degrades to
 // "unknown" without affecting node status or forwarding.
-const PRIMARY_GEOIP_URL: &str = "https://api.ipinfo.io/lite/{ip}?token=536eeb66425cbe";
+// The ipinfo.io provider needs an account token. It is NEVER compiled into the
+// binary: set RELAYPANEL_IPINFO_TOKEN to enable it, otherwise only the
+// keyless fallback provider is used.
+const PRIMARY_GEOIP_URL_TEMPLATE: &str = "https://api.ipinfo.io/lite/{ip}?token=";
+
+fn primary_geoip_url() -> Option<String> {
+    let token = std::env::var("RELAYPANEL_IPINFO_TOKEN").ok()?;
+    let token = token.trim();
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(format!("{PRIMARY_GEOIP_URL_TEMPLATE}{token}"))
+}
 const FALLBACK_GEOIP_URL: &str = "https://ipwho.is/{ip}";
 
 /// The cached GeoIP result stored under key `geoip:{ip}` in KVS.
@@ -90,8 +102,10 @@ async fn fetch_with_fallback(
     ip: &str,
 ) -> Option<GeoIpEntry> {
     // Try primary first.
-    if let Some(entry) = try_fetch(db, cache_key, ip, PRIMARY_GEOIP_URL).await {
-        return Some(entry);
+    if let Some(primary) = primary_geoip_url() {
+        if let Some(entry) = try_fetch(db, cache_key, ip, &primary).await {
+            return Some(entry);
+        }
     }
     // Primary failed — try fallback.
     if let Some(entry) = try_fetch(db, cache_key, ip, FALLBACK_GEOIP_URL).await {

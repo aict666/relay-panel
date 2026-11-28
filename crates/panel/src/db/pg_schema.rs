@@ -312,7 +312,7 @@ CREATE TABLE IF NOT EXISTS node_metrics_history (
     mem_max DOUBLE PRECISION NOT NULL DEFAULT 0,
     conn_sum BIGINT NOT NULL DEFAULT 0,
     conn_max BIGINT NOT NULL DEFAULT 0,
-    PRIMARY KEY (node_id, hour_ts)
+    PRIMARY KEY (group_id, node_id, hour_ts)
 );
 CREATE INDEX IF NOT EXISTS idx_node_metrics_hour ON node_metrics_history(hour_ts);
 CREATE INDEX IF NOT EXISTS idx_node_metrics_group ON node_metrics_history(group_id, hour_ts);
@@ -451,7 +451,7 @@ INSERT INTO schema_version (version) VALUES (1) ON CONFLICT (version) DO NOTHING
 /// The schema revision this build's baseline `PG_SCHEMA_SQL` represents. When a
 /// future release adds a column/table, bump this and add a matching arm in
 /// `run_pg_migrations`. `apply_pg_schema` seeds `schema_version` with revision 1.
-pub const PG_SCHEMA_VERSION: i32 = 48;
+pub const PG_SCHEMA_VERSION: i32 = 49;
 
 /// Apply PG_SCHEMA_SQL to a pool. PostgreSQL's prepared-statement protocol
 /// rejects multi-statement strings ("cannot insert multiple commands into a
@@ -1725,7 +1725,7 @@ pub async fn run_pg_migrations(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
                 mem_max DOUBLE PRECISION NOT NULL DEFAULT 0,
                 conn_sum BIGINT NOT NULL DEFAULT 0,
                 conn_max BIGINT NOT NULL DEFAULT 0,
-                PRIMARY KEY (node_id, hour_ts)
+                PRIMARY KEY (group_id, node_id, hour_ts)
             )",
         )
         .execute(&mut *tx)
@@ -2014,6 +2014,31 @@ pub async fn run_pg_migrations(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
         tx.commit().await?;
     }
 
+    // Mirrors SQLite Migration 64: node_id is self-reported, so node metrics
+    // are keyed by (group_id, node_id, hour_ts). Otherwise one group's token
+    // could overwrite and re-attribute another group's node history.
+    if current < 49 {
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            "ALTER TABLE node_metrics_history DROP CONSTRAINT IF EXISTS node_metrics_history_pkey",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "ALTER TABLE node_metrics_history
+             ADD CONSTRAINT node_metrics_history_pkey PRIMARY KEY (group_id, node_id, hour_ts)",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO schema_version (version) VALUES (49) ON CONFLICT (version) DO NOTHING",
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        tracing::info!("PG migration 49: node metrics key includes group_id");
+    }
+
     Ok(())
 }
 
@@ -2026,7 +2051,7 @@ mod tests {
         // Keep the early-return guard in run_pg_migrations aligned with the
         // highest ordered migration below. A lower value silently skips newer
         // migrations on existing PostgreSQL databases.
-        assert_eq!(PG_SCHEMA_VERSION, 48);
+        assert_eq!(PG_SCHEMA_VERSION, 49);
     }
 
     // A `;` inside a -- line comment must NOT split a statement. This is the

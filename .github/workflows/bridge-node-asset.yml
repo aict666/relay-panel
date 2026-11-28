@@ -39,6 +39,8 @@ permissions:
 jobs:
   bridge:
     name: Copy verified node binaries onto the panel tag
+    # Only the protected default branch may run a release-mutating job.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
@@ -49,26 +51,34 @@ jobs:
     steps:
       - name: Resolve + validate tags
         id: t
+        # The untrusted input is passed through the environment, never
+        # interpolated into the script: an Actions expression expands BEFORE bash parses
+        # the script, so `$(...)` inside the input would run before any check.
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          VER="${{ inputs.version }}"
+          VER="$INPUT_VERSION"
           # Bare X.Y.Z only — no leading 'v', no 'node-' prefix, no slashes /
-          # path traversal. This value ends up in tag names and file operations.
-          if ! printf '%s' "$VER" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "::error::version must be a bare semver like 1.1.1 (got '$VER')"
+          # path traversal. Full-string match ([[ =~ ]] anchors the WHOLE
+          # value; grep would accept a multi-line value one line at a time and
+          # let it inject extra keys into $GITHUB_OUTPUT).
+          if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version must be a bare semver like 1.1.1"
             exit 1
           fi
           echo "node_tag=node-v${VER}" >> "$GITHUB_OUTPUT"
           echo "panel_tag=v${VER}" >> "$GITHUB_OUTPUT"
 
       - name: Require a PUBLISHED node-v release (never a draft)
+        env:
+          NODE_TAG: ${{ steps.t.outputs.node_tag }}
         run: |
-          NODE_TAG="${{ steps.t.outputs.node_tag }}"
           # isDraft==false is the whole point: a draft means node-v*'s verify
           # hasn't published yet, and bridging it would defeat the
           # "invisible until verified" gate that protects unaware old nodes.
           IS_DRAFT=$(gh release view "$NODE_TAG" --json isDraft -q .isDraft 2>/dev/null || echo "missing")
           if [ "$IS_DRAFT" = "missing" ]; then
-            echo "::error::node release $NODE_TAG not found — run this only AFTER node-v${{ inputs.version }} is fully published."
+            echo "::error::node release $NODE_TAG not found — run this only AFTER it is fully published."
             exit 1
           fi
           if [ "$IS_DRAFT" != "false" ]; then
@@ -78,17 +88,19 @@ jobs:
           echo "node release $NODE_TAG is published."
 
       - name: Require the panel v release to exist
+        env:
+          PANEL_TAG: ${{ steps.t.outputs.panel_tag }}
         run: |
-          PANEL_TAG="${{ steps.t.outputs.panel_tag }}"
           if ! gh release view "$PANEL_TAG" >/dev/null 2>&1; then
-            echo "::error::panel release $PANEL_TAG not found — publish panel v${{ inputs.version }} first."
+            echo "::error::panel release $PANEL_TAG not found — publish it first."
             exit 1
           fi
           echo "panel release $PANEL_TAG exists."
 
       - name: Download the verified node assets
+        env:
+          NODE_TAG: ${{ steps.t.outputs.node_tag }}
         run: |
-          NODE_TAG="${{ steps.t.outputs.node_tag }}"
           mkdir -p bridge
           gh release download "$NODE_TAG" --pattern 'relay-node-linux-*' --dir bridge
           echo "----- downloaded -----"
@@ -110,12 +122,14 @@ jobs:
           file relay-node-linux-arm64 | grep -q ELF
 
       - name: Attach verified assets to the panel release
+        env:
+          NODE_TAG: ${{ steps.t.outputs.node_tag }}
+          PANEL_TAG: ${{ steps.t.outputs.panel_tag }}
         run: |
-          PANEL_TAG="${{ steps.t.outputs.panel_tag }}"
           cd bridge
           # --clobber makes the bridge idempotent (safe to re-run).
           gh release upload "$PANEL_TAG" \
             relay-node-linux-amd64 relay-node-linux-amd64.sha256 \
             relay-node-linux-arm64 relay-node-linux-arm64.sha256 \
             --clobber
-          echo "::notice::Bridged node-v${{ inputs.version }} binaries onto $PANEL_TAG — old (<=1.1.0) nodes can now complete their one cross-track upgrade."
+          echo "::notice::Bridged $NODE_TAG binaries onto $PANEL_TAG — old (<=1.1.0) nodes can now complete their one cross-track upgrade."

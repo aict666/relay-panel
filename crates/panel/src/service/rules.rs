@@ -206,6 +206,93 @@ pub fn resolve_auto_port_range(raw: &str) -> (u16, u16) {
     (start as u16, end as u16)
 }
 
+/// Whether a rule is currently LIVE for its owner, i.e. a node would actually
+/// receive it in its config: unpaused, owner not banned / suspended / expired /
+/// over quota, inbound group still authorized (and its preset tunnel still
+/// shared and enabled), and — for an owner-selected custom chain — every hop
+/// group still authorized.
+///
+/// Non-admin control actions (diagnose / restart) are gated on this so a
+/// revoked, hidden, or retired path can no longer be probed or poked.
+pub async fn rule_is_live_for_owner(
+    db: &dyn Repository,
+    rule: &relay_shared::models::ForwardRule,
+) -> Result<bool, DbError> {
+    if rule.paused {
+        return Ok(false);
+    }
+    let active = db.list_active_for_config(rule.device_group_in).await?;
+    if !active.iter().any(|r| r.id == rule.id) {
+        return Ok(false);
+    }
+    if db.is_admin(rule.uid).await? {
+        return Ok(true);
+    }
+    if rule.tunnel_id.is_some() {
+        return Ok(rule.tunnel_enabled != Some(false) && rule.tunnel_shared != Some(false));
+    }
+    if rule.route_mode == "chain" {
+        let hop_ids: Vec<i64> = db
+            .list_rule_hops(rule.id)
+            .await?
+            .into_iter()
+            .map(|h| h.device_group_id)
+            .collect();
+        return user_can_use_custom_chain_hops(db, rule.uid, &hop_ids).await;
+    }
+    Ok(true)
+}
+
+/// Lowest listen port a non-administrator may request explicitly. Ports below
+/// this are privileged host service ports (22/25/53/80/443…) and node hosts run
+/// in the host network namespace, so only an administrator may claim them.
+pub const MIN_TENANT_EXPLICIT_PORT: u16 = 1024;
+
+/// Validate a caller-chosen (explicit) listen port against the inbound group's
+/// configured `port_range`.
+///
+/// * Port 0 is always rejected.
+/// * Administrators may pick any other port (they own the node hosts).
+/// * Non-administrators may never pick a privileged port (< 1024), and when
+///   the group's administrator narrowed `port_range` to an explicit
+///   `start-end`, the port must fall inside it. The unset / `1-65535` sentinel
+///   only bounds auto-assignment, so explicit ports >= 1024 stay allowed there.
+pub fn check_explicit_listen_port(raw_range: &str, port: u16, admin: bool) -> Result<(), String> {
+    if port == 0 {
+        return Err("监听端口不能为 0".into());
+    }
+    if admin {
+        return Ok(());
+    }
+    if port < MIN_TENANT_EXPLICIT_PORT {
+        return Err(format!(
+            "监听端口 {port} 为系统保留端口,普通用户只能使用 {MIN_TENANT_EXPLICIT_PORT}-65535"
+        ));
+    }
+    let s = raw_range.trim();
+    if s.is_empty() || s == "1-65535" {
+        return Ok(());
+    }
+    let (lo, hi) = resolve_auto_port_range(s);
+    if port < lo || port > hi {
+        return Err(format!("监听端口必须在设备组允许范围 {lo}-{hi} 内"));
+    }
+    Ok(())
+}
+
+async fn validate_explicit_listen_port(
+    db: &dyn Repository,
+    device_group_in: i64,
+    port: u16,
+    admin: bool,
+) -> Result<Result<(), String>, DbError> {
+    let range_raw = db
+        .group_port_range(device_group_in)
+        .await?
+        .unwrap_or_default();
+    Ok(check_explicit_listen_port(&range_raw, port, admin))
+}
+
 /// A cheap, dependency-free pseudo-random offset in `[0, span)`, seeded from the
 /// wall clock so successive auto-assignments on the same group spread across the
 /// pool instead of clustering at its low end. `span` is always `>= 1`.
@@ -789,6 +876,18 @@ pub async fn create_rule(
             "自动重启间隔最小 {} 分钟（0 = 关闭）",
             relay_shared::models::MIN_AUTO_RESTART_MINUTES
         )));
+    }
+
+    if let Some(port) = req.listen_port {
+        match validate_explicit_listen_port(db, effective_device_group_in, port, caller_admin).await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => return Err(CreateRuleError::BadRequest(msg)),
+            Err(e) => {
+                tracing::error!("create_rule: group_port_range failed: {}", e);
+                return Err(CreateRuleError::Database(e));
+            }
+        }
     }
 
     let mut attempt = 0u32;
@@ -1539,6 +1638,29 @@ pub async fn update_rule(
         None
     };
 
+    // Only a changed port or inbound group needs re-validation: resubmitting
+    // an unchanged form must keep working for rules an administrator created
+    // on a privileged port on the owner's behalf.
+    let port_changed = req
+        .listen_port
+        .is_some_and(|port| i32::from(port) != existing.listen_port);
+    let group_changed = device_group_in_arg.is_some_and(|gid| gid != existing.device_group_in);
+    if port_changed || group_changed {
+        let effective_group_in = device_group_in_arg.unwrap_or(existing.device_group_in);
+        let effective_port = req
+            .listen_port
+            .unwrap_or_else(|| u16::try_from(existing.listen_port).unwrap_or(0));
+        let admin = matches!(scope, ResourceScope::All);
+        match validate_explicit_listen_port(db, effective_group_in, effective_port, admin).await {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => return Err(UpdateRuleError::BadRequest(msg)),
+            Err(e) => {
+                tracing::error!("update_rule {}: group_port_range failed: {}", id, e);
+                return Err(UpdateRuleError::Database(e));
+            }
+        }
+    }
+
     let update = RuleUpdateData {
         id,
         owner_uid: scope.owner_id(),
@@ -1787,6 +1909,28 @@ mod tests {
         assert_eq!(resolve_auto_port_range("40000-40000"), (40000, 40000));
         // Surrounding whitespace is trimmed on both the whole string and parts.
         assert_eq!(resolve_auto_port_range("  5000 - 6000  "), (5000, 6000));
+    }
+
+    /// Explicit listen ports chosen by tenants honor the group's narrowed
+    /// port_range and never reach privileged host ports.
+    #[test]
+    fn explicit_listen_port_enforces_range_and_privileged_ports() {
+        // Non-admin: privileged ports and port 0 are rejected everywhere.
+        assert!(check_explicit_listen_port("", 80, false).is_err());
+        assert!(check_explicit_listen_port("1-65535", 1023, false).is_err());
+        assert!(check_explicit_listen_port("1-65535", 0, false).is_err());
+        // Non-admin: sentinel range allows any unprivileged port.
+        assert!(check_explicit_listen_port("1-65535", 1024, false).is_ok());
+        assert!(check_explicit_listen_port("", 8080, false).is_ok());
+        // Non-admin: explicit narrowing is enforced.
+        assert!(check_explicit_listen_port("20000-20010", 20005, false).is_ok());
+        assert!(check_explicit_listen_port("20000-20010", 20011, false).is_err());
+        assert!(check_explicit_listen_port("20000-20010", 80, false).is_err());
+        // Even an admin-opened low range never lets tenants below 1024.
+        assert!(check_explicit_listen_port("1-2000", 443, false).is_err());
+        // Admin: any non-zero port.
+        assert!(check_explicit_listen_port("20000-20010", 443, true).is_ok());
+        assert!(check_explicit_listen_port("20000-20010", 0, true).is_err());
     }
 
     /// The ring-scan offset is always inside the pool span, so `lo + offset`

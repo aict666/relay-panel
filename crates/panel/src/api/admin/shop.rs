@@ -290,6 +290,7 @@ pub async fn buy_plan(
             Json(ApiResponse::success(()))
         }
         Err(BuyPlanError::InsufficientBalance) => Json(err(400, "余额不足")),
+        Err(BuyPlanError::FreePlanAlreadyClaimed) => Json(err(409, "免费套餐每个账户只能领取一次")),
         Err(BuyPlanError::PrepaidCyclesPresent) => Json(err(
             409,
             "还有未使用的预付周期，不能直接切换套餐，请联系管理员先处理剩余权益",

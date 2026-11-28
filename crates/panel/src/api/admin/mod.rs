@@ -3828,6 +3828,8 @@ mod tests {
         let (state, _pool) = test_state().await;
         let Json(resp) = register(
             State(state.clone()),
+            axum::extract::ConnectInfo("192.0.2.1:40000".parse().unwrap()),
+            axum::http::HeaderMap::new(),
             Json(RegisterRequest {
                 username: "newuser".into(),
                 password: "validpass1".into(),
@@ -3850,6 +3852,8 @@ mod tests {
 
         let Json(resp) = register(
             State(state.clone()),
+            axum::extract::ConnectInfo("192.0.2.2:40000".parse().unwrap()),
+            axum::http::HeaderMap::new(),
             Json(RegisterRequest {
                 username: "newuser".into(),
                 password: "short".into(), // 5 bytes
@@ -3872,6 +3876,8 @@ mod tests {
 
         let Json(resp) = register(
             State(state.clone()),
+            axum::extract::ConnectInfo("192.0.2.3:40000".parse().unwrap()),
+            axum::http::HeaderMap::new(),
             Json(RegisterRequest {
                 username: "newuser".into(),
                 password: "x".repeat(73),
@@ -3898,6 +3904,8 @@ mod tests {
 
         let Json(resp) = register(
             State(state.clone()),
+            axum::extract::ConnectInfo("192.0.2.4:40000".parse().unwrap()),
+            axum::http::HeaderMap::new(),
             Json(RegisterRequest {
                 username: "newuser".into(),
                 password: pw,
@@ -3923,6 +3931,8 @@ mod tests {
 
         let Json(resp) = register(
             State(state.clone()),
+            axum::extract::ConnectInfo("192.0.2.5:40000".parse().unwrap()),
+            axum::http::HeaderMap::new(),
             Json(RegisterRequest {
                 username: "alice".into(),
                 password: "validpass1".into(),
@@ -3965,9 +3975,21 @@ mod tests {
             password: "validpass1".into(),
             ..Default::default()
         };
-        let Json(r1) = register(State(state.clone()), Json(req.clone())).await;
+        let Json(r1) = register(
+            State(state.clone()),
+            axum::extract::ConnectInfo("192.0.2.6:40000".parse().unwrap()),
+            axum::http::HeaderMap::new(),
+            Json(req.clone()),
+        )
+        .await;
         assert_eq!(r1.code, 0);
-        let Json(r2) = register(State(state.clone()), Json(req)).await;
+        let Json(r2) = register(
+            State(state.clone()),
+            axum::extract::ConnectInfo("192.0.2.7:40000".parse().unwrap()),
+            axum::http::HeaderMap::new(),
+            Json(req),
+        )
+        .await;
         assert_eq!(r2.code, 409, "duplicate username must yield 409");
     }
 
@@ -4138,7 +4160,13 @@ mod tests {
             password: "validpass1".into(),
             plan_id: Some(1),
         };
-        let Json(resp) = register(State(state.clone()), Json(req)).await;
+        let Json(resp) = register(
+            State(state.clone()),
+            axum::extract::ConnectInfo("192.0.2.8:40000".parse().unwrap()),
+            axum::http::HeaderMap::new(),
+            Json(req),
+        )
+        .await;
         assert_eq!(resp.code, 0, "{}", resp.message);
     }
 
@@ -4156,7 +4184,13 @@ mod tests {
             password: "validpass1".into(),
             plan_id: Some(999),
         };
-        let Json(resp) = register(State(state.clone()), Json(req)).await;
+        let Json(resp) = register(
+            State(state.clone()),
+            axum::extract::ConnectInfo("192.0.2.9:40000".parse().unwrap()),
+            axum::http::HeaderMap::new(),
+            Json(req),
+        )
+        .await;
         assert_eq!(resp.code, 400, "must reject plan not in allowed list");
     }
 
@@ -4174,7 +4208,13 @@ mod tests {
             password: "validpass1".into(),
             ..Default::default()
         };
-        let Json(resp) = register(State(state.clone()), Json(req)).await;
+        let Json(resp) = register(
+            State(state.clone()),
+            axum::extract::ConnectInfo("192.0.2.10:40000".parse().unwrap()),
+            axum::http::HeaderMap::new(),
+            Json(req),
+        )
+        .await;
         assert_eq!(resp.code, 0, "should use default plan_id=1");
     }
 
@@ -4304,7 +4344,13 @@ mod tests {
             password: "validpass1".into(),
             plan_id: Some(2),
         };
-        let Json(resp) = register(State(state.clone()), Json(req)).await;
+        let Json(resp) = register(
+            State(state.clone()),
+            axum::extract::ConnectInfo("192.0.2.11:40000".parse().unwrap()),
+            axum::http::HeaderMap::new(),
+            Json(req),
+        )
+        .await;
         assert_eq!(resp.code, 0, "register with plan 2 should succeed");
 
         // Verify the user inherited plan 2's quota.
@@ -5040,7 +5086,7 @@ mod tests {
         let Json(user_bound) = create_rule(
             auth(54, false),
             State(state.clone()),
-            Json(preset_rule("ordinary-bound", 34012)),
+            Json(preset_rule("ordinary-bound", 35005)),
         )
         .await;
         assert_eq!(user_bound.code, 0, "{}", user_bound.message);
